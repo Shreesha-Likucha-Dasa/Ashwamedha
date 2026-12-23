@@ -1,0 +1,28 @@
+# Build artifacts
+/kite-edge
+/dist-bin/
+/bin/
+/cmd/kite-edge/web/
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Runtime data & secrets
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.tar.gz
+*.log
+.env
+.env.local
+api_key
+access_pin
+kite_config.json
+.kill_switch_tripped
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

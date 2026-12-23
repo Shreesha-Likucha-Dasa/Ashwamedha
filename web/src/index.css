@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #090B10;
+    color: #F4F4F5;
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #090B10;
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -20%, rgba(99, 102, 241, 0.08), transparent),
+      radial-gradient(ellipse 60% 40% at 95% 10%, rgba(16, 185, 129, 0.05), transparent);
+    background-attachment: fixed;
+    margin: 0;
+    min-height: 100dvh;
+  }
+}
+
+.glass-card {
+  background: rgba(15, 19, 28, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.glass-card-hover {
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.glass-card-hover:hover {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(19, 24, 36, 0.85);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+/* Markdown report styling */
+.report-md h1 { font-size: 1.25rem; font-weight: 700; color: #F4F4F5; margin: 0 0 0.75rem; }
+.report-md h2 { font-size: 0.95rem; font-weight: 600; color: #E4E4E7; margin: 1.25rem 0 0.5rem; }
+.report-md p { font-size: 0.875rem; color: #A1A1AA; line-height: 1.6; margin: 0.4rem 0; }
+.report-md ul { list-style: disc; padding-left: 1.25rem; color: #A1A1AA; font-size: 0.85rem; line-height: 1.65; }
+.report-md li { margin: 0.25rem 0; }
+.report-md strong { color: #F4F4F5; }
+.report-md code { font-family: var(--font-mono); font-size: 0.8rem; background: rgba(255,255,255,0.06); padding: 0.1rem 0.35rem; border-radius: 4px; color: #C7D2FE; }
+.report-md table { width: 100%; border-collapse: collapse; margin: 0.75rem 0; font-size: 0.825rem; }
+.report-md th { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid rgba(255,255,255,0.12); color: #D4D4D8; font-weight: 600; }
+.report-md td { padding: 0.5rem 0.75rem; border-bottom: 1px solid rgba(255,255,255,0.06); color: #A1A1AA; font-family: var(--font-mono); }
+
+/* Clean dark scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #272D3D; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #3B445B; }
