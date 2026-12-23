@@ -50,7 +50,7 @@ func main() {
 	kiteBinFlag := flag.String("kite-bin", "", "Explicit path to official Zerodha kite binary")
 	modeFlag := flag.String("mode", "", "Initial execution mode: live-dry, replay, or stress")
 	aiFlag := flag.String("ai", "", "Initial AI supervisor mode: mock or live")
-	scenarioFlag := flag.String("scenario", "", "Initial stress scenario if --mode=stress (flash_crash, vix_surge, whipsaw_chop, ai_outage)")
+	scenarioFlag := flag.String("scenario", "", "Initial stress scenario if --mode=stress (flash_crash, vix_surge, whipsaw_chop, ai_outage, illiquid_exit)")
 	replayDateFlag := flag.String("replay-date", "2026-12-22", "Historical replay date (YYYY-MM-DD) when --mode=replay")
 	unsafeLiveFlag := flag.Bool("unsafe-live", false, "DANGER: First safety gate for live orders. Still requires allow_live=true in settings.json")
 	setPinFlag := flag.String("set-pin", "", "Set Access PIN in <data-dir>/access_pin and exit")

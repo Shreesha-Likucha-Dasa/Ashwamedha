@@ -11,7 +11,7 @@ import {
   BatteryCharging,
 } from 'lucide-react';
 import { apiFetch, downloadBackup } from '../lib/api';
-import { HELP } from '../data/helpText';
+import { HELP, LEGACY_STRATEGIES, PRIMARY_STRATEGIES, STRATEGY_META } from '../data/helpText';
 import type { DashboardState, InstrumentInfo, Settings } from '../types';
 import { InfoTooltip } from '../components/InfoTooltip';
 
@@ -237,11 +237,21 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
               className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
             />
           </Field>
-          <Field label="Max Daily Loss (₹)" help={HELP.controls.maxDailyLoss}>
+          <Field label="Max Daily Loss MIS (₹)" help={HELP.controls.maxDailyLoss}>
             <input
               type="number"
               value={form.max_daily_loss_inr}
               onChange={(e) => setForm({ ...form, max_daily_loss_inr: Number(e.target.value) })}
+              className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
+            />
+          </Field>
+          <Field label="NRML Daily Loss Limit (₹)" help="Positional NRML Kill Switch cap (default ₹15,000), separate from intraday MIS ₹5,000. Overnight unrealized gains are never treated as today's loss floor.">
+            <input
+              type="number"
+              min={1000}
+              step={1000}
+              value={form.nrml_max_daily_loss_inr}
+              onChange={(e) => setForm({ ...form, nrml_max_daily_loss_inr: Number(e.target.value) })}
               className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
             />
           </Field>
@@ -425,6 +435,14 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
               className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
             />
           </Field>
+          <Field label="Entry Start (HH:MM IST)" help="Blocks fresh strategy and Phoenix recovery entries before this time in live-dry and replay to skip opening auction noise (default 09:20).">
+            <input
+              type="text"
+              value={form.entry_start_hhmm}
+              onChange={(e) => setForm({ ...form, entry_start_hhmm: e.target.value })}
+              className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
+            />
+          </Field>
           <Field label="MIS Exit (HH:MM IST)">
             <input
               type="text"
@@ -435,37 +453,68 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
           </Field>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          <Field label="Underlying Index / NIFTY 50 Stock">
-            <select
-              value={form.underlying}
-              onChange={(e) => {
-                const sym = e.target.value;
-                const match = instruments.find((i) => i.symbol === sym);
-                setForm({
-                  ...form,
-                  underlying: sym,
-                  lot_size: match?.default_lot_size || form.lot_size,
-                });
-              }}
-              className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs text-white"
-            >
-              <optgroup label="Indices (Cash-Settled)">
-                {instruments.filter((i) => i.category === 'INDEX').map((i) => (
-                  <option key={i.symbol} value={i.symbol}>
-                    {i.symbol} — {i.display_name} (Lot {i.default_lot_size})
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Top NIFTY 50 F&O Stocks (Physical Settlement)">
-                {instruments.filter((i) => i.category === 'STOCK').map((i) => (
-                  <option key={i.symbol} value={i.symbol}>
-                    {i.symbol} — {i.display_name} (Lot {i.default_lot_size})
-                  </option>
-                ))}
-              </optgroup>
-            </select>
-          </Field>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 items-start">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-zinc-400">Universe Selection Mode</span>
+              <div className="inline-flex rounded-xl bg-[#0D1119] p-0.5 border border-white/10">
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, scanner_enabled: true })}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold transition-colors ${
+                    form.scanner_enabled ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Auto-Scan All {instruments.length || 52}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, scanner_enabled: false })}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold transition-colors ${
+                    !form.scanner_enabled ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  Single Symbol Override
+                </button>
+              </div>
+            </div>
+            {form.scanner_enabled ? (
+              <div className="rounded-xl bg-emerald-500/8 border border-emerald-500/20 px-3 py-2 text-[11px] text-emerald-200">
+                Automatically sweeps all {instruments.length || 52} NIFTY 50 &amp; Index underlyings and executes the best eligible `(Underlying + Strategy)` pair.
+              </div>
+            ) : (
+              <Field label="Single Symbol Override">
+                <select
+                  value={form.underlying}
+                  onChange={(e) => {
+                    const sym = e.target.value;
+                    const match = instruments.find((i) => i.symbol === sym);
+                    setForm({
+                      ...form,
+                      underlying: sym,
+                      lot_size: match?.default_lot_size || form.lot_size,
+                    });
+                  }}
+                  className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs text-white"
+                >
+                  <optgroup label="Indices (Cash-Settled)">
+                    {instruments.filter((i) => i.category === 'INDEX').map((i) => (
+                      <option key={i.symbol} value={i.symbol}>
+                        {i.symbol} — {i.display_name} (Lot {i.default_lot_size})
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Top NIFTY 50 F&O Stocks (Physical Settlement)">
+                    {instruments.filter((i) => i.category === 'STOCK').map((i) => (
+                      <option key={i.symbol} value={i.symbol}>
+                        {i.symbol} — {i.display_name} (Lot {i.default_lot_size})
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              </Field>
+            )}
+          </div>
           <Field label="F&O Ban List (comma-separated)" help={HELP.controls.banList}>
             <input
               type="text"
@@ -491,6 +540,114 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             </span>
           </span>
         </label>
+
+        <div className="pt-4 border-t border-white/8 space-y-4">
+          <div className="flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-white">v2 Scanner, Liquidity, Delivery &amp; Phoenix Controls</h3>
+            <InfoTooltip title="Execution Guards" text={HELP.controls.liquidity} />
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+            <Field label="Max Concurrent Baskets" help="Safe default is 1 so Phoenix reserves stay protected (range 1–3).">
+              <input type="number" min={1} max={3} value={form.max_concurrent_baskets} onChange={(e) => setForm({ ...form, max_concurrent_baskets: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Scanner Interval (min)" help="Cadence for 2-stage NIFTY 50 scan in Live Dry-Run (1–60 min, default 5 min; 15 virtual min in Replay).">
+              <input type="number" min={1} max={60} value={form.scanner_interval_min} onChange={(e) => setForm({ ...form, scanner_interval_min: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Min Scanner Score (0–100)" help="No trade is forced below this conviction score; engine stands aside in S0 Cash.">
+              <input type="number" min={0} max={100} value={form.min_scanner_score} onChange={(e) => setForm({ ...form, min_scanner_score: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Max Spread % (Index)" help={HELP.controls.liquidity}>
+              <input type="number" step="0.1" min={0.2} max={10} value={form.max_spread_pct_index} onChange={(e) => setForm({ ...form, max_spread_pct_index: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Max Spread % (Stock)" help="Higher spread tolerance for stock option books (default 2.5%).">
+              <input type="number" step="0.1" min={0.2} max={15} value={form.max_spread_pct_stock} onChange={(e) => setForm({ ...form, max_spread_pct_stock: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Cheap Spread Cap (₹)" help="Tick-aware exception: when option LTP < ₹15, allows 2-tick NSE spreads up to this ₹ cap (default ₹0.25).">
+              <input type="number" step="0.05" min={0.05} max={5} value={form.max_cheap_spread_pts} onChange={(e) => setForm({ ...form, max_cheap_spread_pts: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Min Option LTP (₹)" help="Skips dead deep-OTM strikes below this price (default ₹1.50).">
+              <input type="number" step="0.25" min={0.1} max={20} value={form.min_option_ltp} onChange={(e) => setForm({ ...form, min_option_ltp: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Max LTP Deviation %" help="Rejects entry if sweep price deviates from LTP beyond this % (default 2.0%).">
+              <input type="number" step="0.1" min={0.2} max={15} value={form.max_ltp_dev_pct} onChange={(e) => setForm({ ...form, max_ltp_dev_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Phoenix Min Rounds" help={HELP.controls.phoenix}>
+              <input type="number" min={1} max={8} value={form.phoenix_min_rounds} onChange={(e) => setForm({ ...form, phoenix_min_rounds: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Phoenix Min Trigger Loss (₹)" help="Skips short-strangle recovery on near-breakeven Round-0 exits below this loss (e.g. -₹28.47 after brokerage marks CLOSED_BREAKEVEN, default ₹500).">
+              <input type="number" min={0} step={100} value={form.phoenix_min_trigger_loss_inr} onChange={(e) => setForm({ ...form, phoenix_min_trigger_loss_inr: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Phoenix Max Cycle Loss (₹)" help="Dedicated multi-week cycle risk cap for P2/P3/P4 Phoenix budgets, separate from intraday max_daily_loss_inr (default ₹30,000).">
+              <input type="number" min={1000} step={1000} value={form.phoenix_max_cycle_loss_inr} onChange={(e) => setForm({ ...form, phoenix_max_cycle_loss_inr: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Stock Long Exit (E-N)" help={HELP.controls.delivery}>
+              <input type="number" min={1} max={10} value={form.stock_long_exit_e_day} onChange={(e) => setForm({ ...form, stock_long_exit_e_day: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Stock Short Exit (E-N)" help="Exempt from E-4..E-2 ramp; closes at E-1 15:15 IST by default.">
+              <input type="number" min={0} max={5} value={form.stock_short_exit_e_day} onChange={(e) => setForm({ ...form, stock_short_exit_e_day: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Index Min DTE Exit" help="Cash-settled index cutoff (default 1 DTE, range 0–2).">
+              <input type="number" min={0} max={2} value={form.index_min_dte_exit} onChange={(e) => setForm({ ...form, index_min_dte_exit: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Live Poll Interval (s)" help="Batch market quote cadence in Live Dry-Run (3–30s, default 5s).">
+              <input type="number" min={3} max={30} value={form.live_poll_interval_sec} onChange={(e) => setForm({ ...form, live_poll_interval_sec: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Entry Timeout (s)" help="Cancel unfilled live LIMIT entry orders after this duration and fall back to #2.">
+              <input type="number" min={3} max={120} value={form.entry_timeout_sec} onChange={(e) => setForm({ ...form, entry_timeout_sec: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="P5 Cost Min %" help="CFG_120251 lower cost band gate (default 2.0%).">
+              <input type="number" step="0.1" value={form.p5_cost_pct_min} onChange={(e) => setForm({ ...form, p5_cost_pct_min: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="P5 Cost Max %" help="CFG_120251 upper cost band gate (default 4.0%).">
+              <input type="number" step="0.1" value={form.p5_cost_pct_max} onChange={(e) => setForm({ ...form, p5_cost_pct_max: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="P5 Catastrophe SL %" help="Combined catastrophe stop for CFG_120251 checked before PT (default 35%; set 0 to opt back into no-SL testing).">
+              <input type="number" step="1" min={0} max={100} value={form.p5_comb_sl_pct} onChange={(e) => setForm({ ...form, p5_comb_sl_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Max Single Debit %" help="Caps any single long debit basket (P2, P3, P5, S2) at this % of equity/capital (default 20% = ₹40k on ₹2L).">
+              <input type="number" step="1" min={1} max={100} value={form.max_single_debit_pct} onChange={(e) => setForm({ ...form, max_single_debit_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="P5 Min Leg Volume" help="Minimum volume on both ATM CE & PE for CFG_120251 (default 20).">
+              <input type="number" min={0} value={form.p5_min_leg_volume} onChange={(e) => setForm({ ...form, p5_min_leg_volume: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-[11px] font-medium text-zinc-400">Enabled Strategies Pool (Primary P1–P5 + Legacy S1–S3)</div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {[...PRIMARY_STRATEGIES, ...LEGACY_STRATEGIES].map((sid) => {
+                const checked = form.enabled_strategies?.[sid] ?? true;
+                return (
+                  <label key={sid} className="flex items-center gap-2 rounded-xl bg-white/[0.02] border border-white/8 px-3 py-2 text-xs text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          enabled_strategies: { ...(form.enabled_strategies || {}), [sid]: e.target.checked },
+                        })
+                      }
+                      className="accent-indigo-500"
+                    />
+                    <span className="font-mono font-semibold text-white">{sid}</span>
+                    <span className="text-[10px] text-zinc-400 truncate">{STRATEGY_META[sid].short}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2.5 rounded-xl bg-white/[0.025] border border-white/8 px-3.5 py-2.5 text-xs text-zinc-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={!!form.use_market_order_liquid_exit}
+              onChange={(e) => setForm({ ...form, use_market_order_liquid_exit: e.target.checked })}
+              className="accent-amber-500"
+            />
+            <span>Allow <code>MARKET</code> exits with <code>--market-protection -1</code> on liquid index contracts (stock options always use Marketable LIMIT)</span>
+          </label>
+        </div>
 
         <button
           onClick={save}

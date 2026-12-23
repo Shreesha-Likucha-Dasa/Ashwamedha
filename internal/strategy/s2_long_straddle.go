@@ -6,10 +6,12 @@ import (
 
 	"kite-edge/internal/clock"
 	"kite-edge/internal/models"
+	"kite-edge/internal/risk"
 )
 
 // S2LongStraddle buys ATM CE+PE on coiled volatility + breakout/VIX expansion trigger.
-// Uses strict time-stop and trailing profit lock to prevent theta bleed.
+// v2 fix: tracks true combined basket peak MTM (GroupPeakMTM persisted by the engine)
+// instead of summing independent leg peaks, preventing premature TRAILING_LOCK exits!
 type S2LongStraddle struct{}
 
 func NewS2LongStraddle() *S2LongStraddle { return &S2LongStraddle{} }
@@ -20,7 +22,6 @@ func (s *S2LongStraddle) Name() string          { return "Long Straddle Breakout
 func (s *S2LongStraddle) Evaluate(ctx EvalContext) []models.OrderIntent {
 	myLegs := filterLegs(ctx.OpenLegs, models.StrategyS2)
 	if len(myLegs) > 0 {
-		// Strict time-stop (90 minutes) to curb theta bleed.
 		oldest := myLegs[0].OpenedAt
 		elapsed := ctx.Now.Sub(oldest)
 		entryPremium := 0.0
@@ -29,10 +30,14 @@ func (s *S2LongStraddle) Evaluate(ctx EvalContext) []models.OrderIntent {
 		for _, l := range myLegs {
 			entryPremium += l.EntryPrice * float64(l.Quantity)
 			currentMTM += l.UnrealizedPnL
-			if l.PeakPrice > l.EntryPrice {
-				peakGain += (l.PeakPrice - l.EntryPrice) * float64(l.Quantity)
+			if l.GroupPeakMTM > peakGain {
+				peakGain = l.GroupPeakMTM
 			}
 		}
+		if currentMTM > peakGain {
+			peakGain = currentMTM
+		}
+
 		timeStopMin := ctx.Settings.S2TimeStopMin
 		if timeStopMin <= 0 {
 			timeStopMin = 90
@@ -52,11 +57,9 @@ func (s *S2LongStraddle) Evaluate(ctx EvalContext) []models.OrderIntent {
 		if elapsed.Minutes() >= float64(timeStopMin) && currentMTM <= entryPremium*0.05 {
 			return exitAll(myLegs, ctx.Snapshot, "TIME_STOP")
 		}
-		// Trailing profit lock: once gain > trailAct of debit, protect trailLock of peak gain.
 		if entryPremium > 0 && peakGain >= entryPremium*trailAct && currentMTM <= peakGain*trailLock {
 			return exitAll(myLegs, ctx.Snapshot, "TRAILING_LOCK")
 		}
-		// Hard combined SL at -combSL of debit paid.
 		if entryPremium > 0 && currentMTM <= -entryPremium*combSL {
 			return exitAll(myLegs, ctx.Snapshot, "COMBINED_SL")
 		}
@@ -66,7 +69,6 @@ func (s *S2LongStraddle) Evaluate(ctx EvalContext) []models.OrderIntent {
 	if !canEnterCommon(ctx, 30) {
 		return nil
 	}
-	// Require coiled vol breakout OR VIX surge expansion.
 	breakout := ctx.Snapshot.Spot > ctx.Snapshot.ORBHigh || ctx.Snapshot.Spot < ctx.Snapshot.ORBLow
 	vixRising := ctx.Snapshot.VIXOpen > 0 && ctx.Snapshot.VIX >= ctx.Snapshot.VIXOpen*1.08
 	if !breakout && !vixRising {
@@ -90,19 +92,19 @@ func (s *S2LongStraddle) Evaluate(ctx EvalContext) []models.OrderIntent {
 	return []models.OrderIntent{
 		{
 			Tag: makeTag("S2B", ctx.Snapshot.StepIndex, ce.Strike, "CE"),
-			Strategy: models.StrategyS2, GroupID: groupID, Exchange: "NFO",
+			Strategy: models.StrategyS2, GroupID: groupID, Underlying: ctx.Snapshot.Underlying, Exchange: "NFO",
 			Tradingsymbol: ce.Tradingsymbol, Strike: ce.Strike, OptionType: "CE", Expiry: ctx.Snapshot.Expiry,
 			TransactionType: "BUY", OrderType: "LIMIT", Product: ctx.Product, Quantity: qty, Lots: lots,
-			LimitPrice: ce.Ask, Reason: "LONG_STRADDLE_CE",
-			StopLossPct: slPct, GTTTriggerPrice: round2(math.Max(1.0, ce.Ask*(1-slPct))),
+			LimitPrice: risk.SnapTick05(ce.Ask), Reason: "LONG_STRADDLE_CE",
+			StopLossPct: slPct, GTTTriggerPrice: risk.SnapTick05(math.Max(1.0, ce.Ask*(1-slPct))),
 		},
 		{
 			Tag: makeTag("S2B", ctx.Snapshot.StepIndex, pe.Strike, "PE"),
-			Strategy: models.StrategyS2, GroupID: groupID, Exchange: "NFO",
+			Strategy: models.StrategyS2, GroupID: groupID, Underlying: ctx.Snapshot.Underlying, Exchange: "NFO",
 			Tradingsymbol: pe.Tradingsymbol, Strike: pe.Strike, OptionType: "PE", Expiry: ctx.Snapshot.Expiry,
 			TransactionType: "BUY", OrderType: "LIMIT", Product: ctx.Product, Quantity: qty, Lots: lots,
-			LimitPrice: pe.Ask, Reason: "LONG_STRADDLE_PE",
-			StopLossPct: slPct, GTTTriggerPrice: round2(math.Max(1.0, pe.Ask*(1-slPct))),
+			LimitPrice: risk.SnapTick05(pe.Ask), Reason: "LONG_STRADDLE_PE",
+			StopLossPct: slPct, GTTTriggerPrice: risk.SnapTick05(math.Max(1.0, pe.Ask*(1-slPct))),
 		},
 	}
 }

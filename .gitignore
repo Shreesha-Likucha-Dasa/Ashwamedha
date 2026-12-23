@@ -9,11 +9,14 @@
 
 # Runtime data & secrets
 /data/
+ashwamedha_audit*.txt
+audit.txt
 *.db
 *.db-wal
 *.db-shm
 *.tar.gz
 *.log
+*.pid
 .env
 .env.local
 api_key

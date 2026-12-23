@@ -1,32 +1,35 @@
-# KiteEdge Plain-English Concepts Guide
+# KiteEdge v2 Plain-English Concepts & Strategy Specs
 
-New to options trading or self-hosting? Here is every technical and trading word used inside KiteEdge, explained in everyday English.
+Every technical term, trading concept, and **exact imported strategy parameter** from `Shreesha-Likucha-Dasa/trading-strategies`.
 
-## Technical Terms
-
-| Term | Plain-English Meaning |
-| :--- | :--- |
-| **Go (Golang) Single Binary** | A programming language that packs the entire backend server **and** the web dashboard into **one single file** (`kite-edge`). No Python virtualenvs, no `node_modules`, no Docker needed on your phone. |
-| **SQLite (WAL mode)** | A tiny, reliable database saved as a single file (`data/trader.db`). **WAL** (Write-Ahead Logging) lets the dashboard read data while the trading engine writes at the same time without locking or corruption. |
-| **Zerodha Kite CLI (`kite`)** | Zerodha's official command-line tool that talks directly to Kite Connect using your normal login. KiteEdge calls this official static binary with `--json` and never uses unofficial Python scrapers. |
-| **PTY Login** | A "virtual terminal" inside Go that lets the web dashboard smoothly type your Kite login answers into `kite auth login` when you click **Kite Login**. Your password and 2FA code are streamed straight into the login prompt and **never saved or logged**. |
-| **Tailscale `tsnet`** | Private encrypted HTTPS networking built **directly inside** the `kite-edge` binary. It gives your old Android phone a private `https://kite-edge.<your-tailnet>.ts.net` address you can open from anywhere—no router port forwarding and no Tailscale app required on the old phone. |
-| **PWA (Progressive Web App)** | A website that can be added to your phone's home screen and opens full-screen like a native app without going through the Play Store. |
-| **Clock Injection / Virtual Clock** | Instead of reading the real wall clock directly, strategies ask a swappable `Clock`. That lets Historical Replay run an entire 6-hour trading day in seconds using the exact same strategy code as live trading. |
-| **Keep-Alive & Phantom Process Killer** | Android likes to put background apps to sleep to save battery. `scripts/deploy-android.sh` uses ADB commands (same pattern as EdgeDeck) to disable Doze and Android 12+'s Phantom Process Killer so KiteEdge stays awake 24/7. |
-
-## Trading Terms
+## 1. Platform & Safety Concepts
 
 | Term | Plain-English Meaning |
 | :--- | :--- |
-| **Dry-Run Mode** | Pretend trading with **real** prices and realistic fees/slippage, but **zero real money**. KiteEdge omits `--confirm` on every `kite` write command by default, so Zerodha only sends back a preview. |
-| **Bid vs Ask (Slippage)** | **Ask** is the price sellers demand (what you realistically pay when **buying**). **Bid** is what buyers offer (what you realistically get when **selling**). KiteEdge simulates fills at Ask for buys and Bid for sells (plus a pessimistic slippage buffer) so results never look artificially rosy. |
-| **MIS (Intraday)** | "Margin Intraday Square-off." Positions open and close on the **same day**. KiteEdge enforces a mandatory exit (default `15:15 IST`) so you never accidentally carry intraday trades overnight. |
-| **NRML + GTT (Positional)** | Multi-day option positions saved in SQLite across restarts. **GTT** (Good Till Triggered) previews server-side stop triggers on Zerodha. KiteEdge also exits automatically when **DTE** (Days To Expiry) falls to or below your threshold. |
-| **MTM (Mark-to-Market)** | Your **combined** profit or loss right now: closed trades (realized) plus currently open trades (unrealized) priced at live market quotes after charges. |
-| **Hard Daily MTM Kill Switch** | An emergency circuit breaker. If your MTM drops to `-max_daily_loss_inr` (for example, `-₹5,000`), KiteEdge immediately squares off every open leg, writes a lock file (`data/.kill_switch_tripped`), and refuses new trades until you consciously tick a checkbox and reset it. |
-| **Iron Fly (`S1`)** | A calm-market strategy that sells an At-The-Money (middle) Call and Put to collect time decay, **plus** buys cheaper outer Call and Put "wings" as insurance so your maximum loss is capped. |
-| **Long Straddle (`S2`)** | Buying both an ATM Call and Put right before a big expected move. Makes money if the market moves sharply **either up or down**, but loses slowly to time decay (theta) if the market stays flat. |
-| **Directional Spread (`S3`)** | A Bull Put Credit Spread (when price breaks above opening range & VWAP) or Bear Call Credit Spread (when price breaks below both), always paired with a protective outer option. |
-| **A/B Benchmark** | Compares what KiteEdge earned **with** the AI supervisor filtering bad days against a dumb **Raw `S1` Baseline** that blindly runs Iron Fly every single day. The difference is your **AI Filter Alpha**. |
-| **India VIX** | The market's "fear gauge" measuring expected volatility. When VIX surges rapidly, selling options gets dangerous and the AI supervisor shifts toward `S0` (Cash) or `S2` (Long Straddle). |
+| **Go Single Binary (`CGO_ENABLED=0`)** | Entire server + React 19 dashboard packed into one static binary (`kite-edge`). No Python or Node needed on your phone. |
+| **Pure-Go SQLite (WAL)** | Reliable single-file DB (`data/trader.db`). Write-Ahead Logging lets reads and writes run safely together. |
+| **Android DNS Tunnel Proxy** | Static `musl` Linux binaries (like `kite`) expect `/etc/resolv.conf`, which Android omits. `internal/netutil/dns_proxy.go` runs a loopback-only HTTP `CONNECT` proxy backed by Go's Android DNS resolver (zero TLS interception). |
+| **Tailscale `tsnet`** | Encrypted HTTPS networking compiled inside `kite-edge` — remote access without port forwarding or installing a VPN app. |
+| **Dual-Lock Dry-Run** | `--confirm` is NEVER passed unless **both** `--unsafe-live` AND `allow_live=true` are set. |
+| **5-Level Depth & LTP Deviation Guard** | Checks top-of-book Bid-Ask spread %, cumulative L1–L3 quantity, and sweep price deviation vs LTP before placing a `0.05`-tick capped `LIMIT` entry. |
+| **Chasing Marketable LIMIT Exit** | Closes **short buybacks strictly before long protective wings**, stepping `±1% → ±3% → ±6% → ±10%` via `orders modify` on the same `order_id` (max 25 modifies, clamped to `±25%` LTP). Never closes a leg in SQLite until confirmed — raises `EXIT_PENDING_MANUAL` if liquidity vanishes. |
+| **NSE Expiry Calendar** | `NIFTY` = weekly Tuesday expiries. `BANKNIFTY` and all NIFTY 50 stocks = **monthly (last Tuesday of the month)** only. |
+| **Physical Delivery Cutoffs (`E-N`)** | Trading days remaining until expiry. **Stock Longs** exit by **`E-4 15:15 IST`** (before Zerodha's staggered delivery margin ramp: `10%` E-4 → `25%` E-3 → `45%` E-2 → `25%` E-1 → `50%` expiry). **Stock Shorts** are exempt from `E-4..E-2`: new entries stop after `E-2 14:30 IST`, force exit at **`E-1 15:15 IST`**. Indices are cash-settled. |
+| **Phoenix Pre-Flight Budgeter** | Reserves `PeakMargin(R rounds) + Sum(PlannedSL_Loss for rounds 1..R-1) + 15% buffer`. Auto-downscales rounds (`8R→6R→5R→4R→3R→2R` / `4R→3R→2R`) or lots down to `1` to fit available funds and `phoenix_max_cycle_loss_inr` (default `₹30,000`, separate from intraday `max_daily_loss_inr`) — **never** distorts stop-loss %. Round-0 `BASE_OPEN` is persisted only after fill confirmation; exits with loss `< phoenix_min_trigger_loss_inr` (`₹500`) close as `CLOSED_BREAKEVEN`. |
+| **Unified Margin & Post-April-2026 Charges** | `risk.EstimateStrategyMargin` keeps Scanner and Engine aligned (`P1` `14%` idx / `18%` stock; `P4` `11%` idx / `14%` stock). `max_single_debit_pct` (`20%`) caps any long debit basket. Local charges use post-April 1, 2026 NSE options rates (`0.15%` rounded sell STT, `0.03553%` exchange txn). |
+| **Auto-Scan All 52 & Universe Replay** | Default UI sweeps all `52` NIFTY 50 + Index underlyings automatically with no mandatory symbol picker (`Single Symbol Override` hides/shows the dropdown). `UniverseReplayFeed` steps multiple symbols synchronously on one `VirtualClock` (`replay_scope: "universe"`), reporting per-symbol provenance (`universe_sources`). |
+| **Per-Group Exits & Partial-Fill Rollback** | Open legs are grouped by `(Strategy, Underlying)` so stock delivery cutoffs (`E-4` Long / `E-1` Short) use each leg's real snapshot even while primary feed is `NIFTY`. Multi-leg partial fills immediately square off filled orphan leg(s) (`PARTIAL_ENTRY_ROLLBACK`) and clean up uncompleted Round-0 Phoenix cycles. |
+| **VirtualClock Determinism** | `strategy/`, `risk/`, `feed/`, and `scanner/` never call `time.Now()`. Live, Replay, and Stress execute the exact same deterministic code paths. |
+
+## 2. Exact Parameters Imported from `trading-strategies`
+
+| ID | Source Preset / File | Side & Legs | Entry Timing | Stop Loss | Target / Lock | Recovery (Phoenix) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`P1`** | `dte7_atm_pt40` (`backtester_v2.py`) | Short ATM Straddle (`CE+PE`) | Stocks `4–7` TD · `NIFTY` `3–6` TD · `BANKNIFTY` `3–7` TD | Per-leg `entry + 0.75 × Y` (`Y = min(CE, PE)`, `move_to_cost=false`) | Combined **`+40.0%`** of `CE+PE` credit (true basket P&L) | None |
+| **`P2`** | `long_phoenix_8` (`backtester_v3.py`) | Long ATM Straddle (`CE+PE`) | Day-1 / Non-7-DTE (`td > 7` on stocks) | Per-leg `max(0.05, entry - 0.50 × Y)` | No PT; **MFE Lock:** peak `>= +45.0%` → `+2.0%` floor (full debit + Leg 1 realized) | Up to **`8R`** if loss `>= ₹500` (cooldown respected): R1 `35%` PT cap `3×`; R2–8 `40%` PT cap `5×` |
+| **`P3`** | `ce_long_7d_sl40_phx4` (`single_leg_v3_1.py`) | Long ATM `CE` | Stocks `5–7` TD · `NIFTY` `3–6` TD · `BANKNIFTY` `3–7` TD | **`40.0%`** (`entry × 0.60`) | None (expiry / `E-4`) | Up to **`4R`** `OTM+1` Short `CE` |
+| **`P4`** | `ce_short_7d_sl40_phx4` (`single_leg_v3_1.py`) | Short ATM `CE` | Stocks `4–7` TD · `NIFTY` `3–6` TD · `BANKNIFTY` `3–7` TD | **`40.0%`** (`entry × 1.40`) | None (expiry / `E-1`) | Up to **`4R`** `OTM+1` Short `CE` |
+| **`P5`** | `cfg_120251_dte20_cheap_pt15_d10` (`backtester_v3_2.py`) | Long ATM Straddle (`CE+PE`) | `DTE-20` (`16–24` TD window; no `min(20)` clamp) | **`35%` default** catastrophe SL (`p5_comb_sl_pct`, checked **before** PT; `0` = off) | **`+15.0%`** combined debit; cost gate **`[2.0%, 4.0%]`**; `max_single_debit_pct` `20%` | Exits at **`10-DTE`** |
+| **`S1`** | Legacy KiteEdge Iron Fly | Short ATM + Long wings | `09:20–14:45` | Leg SL + persisted `GroupNetCredit` combined SL | Persisted `GroupNetCredit` combined target | None |
+| **`S2`** | Legacy KiteEdge Long Straddle | Long ATM (`CE+PE`) | ORB breakout / VIX `+8%` | Hard combined SL + time-stop | True combined `GroupPeakMTM` trailing lock | None |
+| **`S3`** | Legacy KiteEdge Spread | Bull Put / Bear Call | ORB + VWAP aligned | Leg SL + persisted `GroupNetCredit` combined SL | Persisted `GroupNetCredit` combined target | None |

@@ -59,44 +59,85 @@ func ResolvePaths(dataDir string) (Paths, error) {
 	return p, nil
 }
 
-// DefaultSettings returns conservative Dry-Run-first defaults for Nifty options.
+// DefaultEnabledStrategies returns P1-P5 + S0 enabled as primary, S1-S3 opt-in secondary (default enabled for A/B).
+func DefaultEnabledStrategies() map[string]bool {
+	return map[string]bool{
+		"P1": true,
+		"P2": true,
+		"P3": true,
+		"P4": true,
+		"P5": true,
+		"S0": true,
+		"S1": true,
+		"S2": true,
+		"S3": true,
+	}
+}
+
+// DefaultSettings returns conservative Dry-Run-first defaults for KiteEdge v2.
 func DefaultSettings() models.Settings {
 	return models.Settings{
-		AllowLive:         false,
-		DefaultMode:       models.ModeLiveDry,
-		DefaultProduct:    models.ProductMIS,
-		SelectionMode:     models.SelectAutoAI,
-		ManualStrategy:    models.StrategyS0,
-		Underlying:         "NIFTY",
-		LotSize:            65,
-		BaseLots:           1,
-		MaxLots:            4,
-		MaxDailyLossINR:    5000,
-		MaxDailyOrders:     24,
-		SlippagePts:        0.5,
-		ExpiryMode:         "auto_roll",
-		LegStopLossPct:     0.28,
-		CombinedTargetPct:  0.45,
-		CombinedStopPct:    0.35,
-		S2TimeStopMin:      90,
-		S2TrailActivatePct: 0.20,
-		S2TrailLockPct:     0.55,
-		S2CombinedStopPct:  0.22,
-		S1WingSteps:        4,
-		S3ShortOffsetSteps: 1,
-		S3HedgeOffsetSteps: 3,
-		NRMLMinDTEExit:     1,
-		IntradayExitHHMM:   "15:15",
-		AIScanIntervalMin:  20,
-		AIProvider:         "gemini",
-		AIMode:             models.AIModeMock,
-		GeminiModel:        "gemini-2.5-flash",
-		ClaudeModel:        "claude-sonnet-4-20250514",
-		FnOBanList:              []string{},
-		MarginCapitalINR:        200000,
-		ReentryCooldownMin:      15,
-		MaxEntriesPerDay:        2,
-		ReplayAutoUnlockNextDay: true,
+		AllowLive:                false,
+		DefaultMode:              models.ModeLiveDry,
+		DefaultProduct:           models.ProductMIS,
+		SelectionMode:            models.SelectAutoAI,
+		ManualStrategy:           models.StrategyS0,
+		Underlying:               "NIFTY",
+		ScannerEnabled:           true,
+		EnabledStrategies:        DefaultEnabledStrategies(),
+		MaxConcurrentBaskets:     1,
+		ScannerIntervalMin:       5,
+		MinScannerScore:          68,
+		MaxSpreadPctIndex:        1.5,
+		MaxSpreadPctStock:        2.5,
+		MaxCheapSpreadPts:        0.25,
+		MinOptionLTP:             1.50,
+		MaxLTPDevPct:             2.0,
+		EntryTimeoutSec:          20,
+		LivePollIntervalSec:      5,
+		UseMarketOrderLiquidExit: false,
+		IndexMinDTEExit:          1,
+		StockLongExitEDay:        4,
+		StockShortExitEDay:       1,
+		PhoenixMinRounds:         2,
+		PhoenixMinTriggerLossINR: 500.0,
+		PhoenixMaxCycleLossINR:   30000,
+		P5CostPctMin:             2.0,
+		P5CostPctMax:             4.0,
+		P5CombSLPct:              35.0,
+		P5MinLegVolume:           20,
+		MaxSingleDebitPct:        20.0,
+		LotSize:                  65,
+		BaseLots:                 1,
+		MaxLots:                  4,
+		MaxDailyLossINR:          5000,
+		NRMLMaxDailyLossINR:      15000,
+		MaxDailyOrders:           24,
+		SlippagePts:              0.5,
+		ExpiryMode:               "auto_roll",
+		LegStopLossPct:           0.28,
+		CombinedTargetPct:        0.45,
+		CombinedStopPct:          0.35,
+		S2TimeStopMin:            90,
+		S2TrailActivatePct:       0.20,
+		S2TrailLockPct:           0.55,
+		S2CombinedStopPct:        0.22,
+		S1WingSteps:              4,
+		S3ShortOffsetSteps:       1,
+		S3HedgeOffsetSteps:       3,
+		NRMLMinDTEExit:           1,
+		EntryStartHHMM:           "09:20",
+		IntradayExitHHMM:         "15:15",
+		AIScanIntervalMin:        20,
+		AIProvider:               "gemini",
+		AIMode:                   models.AIModeMock,
+		GeminiModel:              "gemini-2.5-flash",
+		ClaudeModel:              "claude-sonnet-4-20250514",
+		FnOBanList:               []string{},
+		MarginCapitalINR:         200000,
+		ReentryCooldownMin:       15,
+		MaxEntriesPerDay:         2,
+		ReplayAutoUnlockNextDay:  true,
 	}
 }
 
@@ -140,6 +181,92 @@ func (m *Manager) Load() error {
 func sanitize(s *models.Settings) {
 	if s.LotSize <= 0 {
 		s.LotSize = 65
+	}
+	if s.EnabledStrategies == nil {
+		s.EnabledStrategies = DefaultEnabledStrategies()
+	} else {
+		def := DefaultEnabledStrategies()
+		for k, v := range def {
+			if _, ok := s.EnabledStrategies[k]; !ok {
+				s.EnabledStrategies[k] = v
+			}
+		}
+		s.EnabledStrategies["S0"] = true // Safe harbor is always enabled.
+	}
+	if s.MaxConcurrentBaskets < 1 || s.MaxConcurrentBaskets > 3 {
+		s.MaxConcurrentBaskets = 1
+	}
+	if s.ScannerIntervalMin < 1 || s.ScannerIntervalMin > 60 {
+		s.ScannerIntervalMin = 5
+	}
+	if s.PhoenixMaxCycleLossINR <= 0 {
+		s.PhoenixMaxCycleLossINR = 30000
+	}
+	if s.PhoenixMinTriggerLossINR < 0 {
+		s.PhoenixMinTriggerLossINR = 500.0
+	}
+	if s.P5CombSLPct < 0 || s.P5CombSLPct > 100 {
+		s.P5CombSLPct = 35.0
+	}
+	if s.MaxSingleDebitPct <= 0 || s.MaxSingleDebitPct > 100 {
+		s.MaxSingleDebitPct = 20.0
+	}
+	if s.MinScannerScore < 0 || s.MinScannerScore > 100 {
+		s.MinScannerScore = 68
+	}
+	if s.MaxSpreadPctIndex <= 0 || s.MaxSpreadPctIndex > 20 {
+		s.MaxSpreadPctIndex = 1.5
+	}
+	if s.MaxSpreadPctStock <= 0 || s.MaxSpreadPctStock > 20 {
+		s.MaxSpreadPctStock = 2.5
+	}
+	if s.MaxCheapSpreadPts < 0 || s.MaxCheapSpreadPts > 5.0 {
+		s.MaxCheapSpreadPts = 0.25
+	}
+	if s.MaxCheapSpreadPts == 0 {
+		s.MaxCheapSpreadPts = 0.25
+	}
+	if s.MinOptionLTP <= 0 || s.MinOptionLTP > 20 {
+		s.MinOptionLTP = 1.50
+	}
+	if s.NRMLMaxDailyLossINR <= 0 {
+		s.NRMLMaxDailyLossINR = 15000
+	}
+	if strings.TrimSpace(s.EntryStartHHMM) == "" {
+		s.EntryStartHHMM = "09:20"
+	}
+	if s.MaxLTPDevPct <= 0 || s.MaxLTPDevPct > 25 {
+		s.MaxLTPDevPct = 2.0
+	}
+	if s.EntryTimeoutSec < 3 || s.EntryTimeoutSec > 120 {
+		s.EntryTimeoutSec = 20
+	}
+	if s.LivePollIntervalSec < 3 || s.LivePollIntervalSec > 30 {
+		s.LivePollIntervalSec = 5
+	}
+	if s.IndexMinDTEExit < 0 || s.IndexMinDTEExit > 2 {
+		s.IndexMinDTEExit = 1
+	}
+	if s.StockLongExitEDay < 1 || s.StockLongExitEDay > 10 {
+		s.StockLongExitEDay = 4
+	}
+	if s.StockShortExitEDay < 0 || s.StockShortExitEDay > 5 {
+		s.StockShortExitEDay = 1
+	}
+	if s.PhoenixMinRounds < 1 || s.PhoenixMinRounds > 8 {
+		s.PhoenixMinRounds = 2
+	}
+	if s.P5CostPctMin < 0 || s.P5CostPctMin > 10 {
+		s.P5CostPctMin = 2.0
+	}
+	if s.P5CostPctMax <= s.P5CostPctMin || s.P5CostPctMax > 20 {
+		s.P5CostPctMax = 4.0
+	}
+	if s.P5CombSLPct < 0 || s.P5CombSLPct > 100 {
+		s.P5CombSLPct = 0
+	}
+	if s.P5MinLegVolume < 0 {
+		s.P5MinLegVolume = 20
 	}
 	if s.ReentryCooldownMin < 0 {
 		s.ReentryCooldownMin = 0
@@ -231,7 +358,7 @@ func sanitize(s *models.Settings) {
 	if s.DefaultMode != models.ModeLiveDry && s.DefaultMode != models.ModeReplay && s.DefaultMode != models.ModeStress {
 		s.DefaultMode = models.ModeLiveDry
 	}
-	if s.ManualStrategy != models.StrategyS0 && s.ManualStrategy != models.StrategyS1 && s.ManualStrategy != models.StrategyS2 && s.ManualStrategy != models.StrategyS3 {
+	if !models.IsValidStrategyID(s.ManualStrategy) {
 		s.ManualStrategy = models.StrategyS0
 	}
 	if s.MarginCapitalINR <= 0 {
@@ -245,6 +372,12 @@ func (m *Manager) Get() models.Settings {
 	cp := m.settings
 	if m.settings.FnOBanList != nil {
 		cp.FnOBanList = append([]string(nil), m.settings.FnOBanList...)
+	}
+	if m.settings.EnabledStrategies != nil {
+		cp.EnabledStrategies = make(map[string]bool, len(m.settings.EnabledStrategies))
+		for k, v := range m.settings.EnabledStrategies {
+			cp.EnabledStrategies[k] = v
+		}
 	}
 	return cp
 }
@@ -271,7 +404,6 @@ func maskKey(k string) string {
 func (m *Manager) Update(next models.Settings) (models.Settings, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Preserve existing secrets if frontend sends masked placeholders.
 	if strings.Contains(next.GeminiAPIKey, "••••") {
 		next.GeminiAPIKey = m.settings.GeminiAPIKey
 	}
@@ -308,7 +440,6 @@ func LoadOrGeneratePin(paths Paths) (string, error) {
 			return v, nil
 		}
 	}
-	// Generate a memorable 6-digit numeric PIN for easy phone entry.
 	n, err := rand.Int(rand.Reader, big.NewInt(900000))
 	if err != nil {
 		buf := make([]byte, 8)

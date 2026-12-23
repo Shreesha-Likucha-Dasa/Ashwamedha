@@ -17,19 +17,22 @@ import {
 import { apiFetch, downloadEventsLog } from '../lib/api';
 import { formatDateTimeIST, formatINR } from '../lib/format';
 import { HELP, STRESS_SCENARIOS } from '../data/helpText';
-import type { AIMode, DashboardState, EngineEvent, StressScenario } from '../types';
+import type { AIMode, DashboardState, EngineEvent, InstrumentInfo, StressScenario } from '../types';
 import { InfoTooltip } from '../components/InfoTooltip';
 import { Sparkline } from '../components/Sparkline';
 
 interface LabViewProps {
   state: DashboardState;
+  instruments: InstrumentInfo[];
   onRefresh: () => void;
   onToast: (kind: 'success' | 'warn' | 'error', msg: string) => void;
 }
 
-export function LabView({ state, onRefresh, onToast }: LabViewProps) {
+export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps) {
   const [fromDate, setFromDate] = useState('2026-12-22');
   const [toDate, setToDate] = useState('2026-12-22');
+  const [replayScope, setReplayScope] = useState<'universe' | 'single'>('universe');
+  const [singleSymbol, setSingleSymbol] = useState(state.snapshot?.underlying || 'NIFTY');
   const [speed, setSpeed] = useState(60);
   const [aiMode, setAIMode] = useState<AIMode>('mock');
   const [events, setEvents] = useState<EngineEvent[]>([]);
@@ -38,13 +41,15 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
   const [eventsHasMore, setEventsHasMore] = useState(false);
   const [evCategory, setEvCategory] = useState('ALL');
   const [evSearch, setEvSearch] = useState('');
+  const [allRooms, setAllRooms] = useState(false);
 
-  const loadEvents = async (limitOverride = eventsLimit, catOverride = evCategory, qOverride = evSearch) => {
+  const loadEvents = async (limitOverride = eventsLimit, catOverride = evCategory, qOverride = evSearch, allOverride = allRooms) => {
     try {
       const params = new URLSearchParams({
         limit: String(limitOverride),
         offset: '0',
       });
+      if (!allOverride) params.set('mode', state.mode);
       if (catOverride !== 'ALL') params.set('category', catOverride);
       if (qOverride.trim()) params.set('q', qOverride.trim());
       const res = await apiFetch<{ events: EngineEvent[]; total: number; has_more: boolean }>(
@@ -59,8 +64,8 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
   };
 
   useEffect(() => {
-    loadEvents(eventsLimit, evCategory, evSearch);
-  }, [state.snapshot?.step_index, state.kill_switch.tripped, eventsLimit, evCategory, evSearch]);
+    loadEvents(eventsLimit, evCategory, evSearch, allRooms);
+  }, [state.snapshot?.step_index, state.kill_switch.tripped, state.mode, eventsLimit, evCategory, evSearch, allRooms]);
 
   const clearLogs = async () => {
     if (!window.confirm('Clear all event log entries? (Trades, orders, positions, and settings stay safe.)')) return;
@@ -87,10 +92,18 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
   const startReplay = async () => {
     try {
       const end = toDate < fromDate ? fromDate : toDate;
+      if (replayScope === 'single') {
+        await apiFetch('/api/underlying', {
+          method: 'POST',
+          body: JSON.stringify({ symbol: singleSymbol }),
+        });
+      }
       await apiFetch('/api/mode', {
         method: 'POST',
         body: JSON.stringify({
           mode: 'replay',
+          replay_scope: replayScope,
+          symbols: replayScope === 'single' ? [singleSymbol] : undefined,
           from_date: fromDate,
           to_date: end,
           speed,
@@ -98,7 +111,10 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
           reset_kill_switch: true,
         }),
       });
-      onToast('success', `Replay started (${fromDate}${end !== fromDate ? ` → ${end}` : ''}, ${speed === 0 ? 'Max' : speed + 'x'}).`);
+      onToast(
+        'success',
+        `${replayScope === 'universe' ? 'Universe Auto-Scan' : singleSymbol} replay started (${fromDate}${end !== fromDate ? ` → ${end}` : ''}, ${speed === 0 ? 'Max' : speed + 'x'}).`
+      );
       onRefresh();
     } catch (e) {
       onToast('error', e instanceof Error ? e.message : 'Replay start failed');
@@ -160,6 +176,8 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
         return Shuffle;
       case 'ai_outage':
         return WifiOff;
+      case 'illiquid_exit':
+        return ShieldAlert;
     }
   };
 
@@ -179,6 +197,44 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
               Historical Replay
               <InfoTooltip title="After-Hours Replay" text={HELP.modes.replay} />
             </h2>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-[11px] text-zinc-400">Replay Scope</label>
+            <div className="grid grid-cols-2 rounded-xl bg-[#0D1119] border border-white/10 p-0.5">
+              <button
+                type="button"
+                onClick={() => setReplayScope('universe')}
+                className={`rounded-lg py-1.5 text-[11px] font-semibold ${
+                  replayScope === 'universe' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Universe Auto-Scan
+              </button>
+              <button
+                type="button"
+                onClick={() => setReplayScope('single')}
+                className={`rounded-lg py-1.5 text-[11px] font-semibold ${
+                  replayScope === 'single' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Single Symbol
+              </button>
+            </div>
+            {replayScope === 'single' && instruments.length > 0 && (
+              <select
+                value={singleSymbol}
+                onChange={(e) => setSingleSymbol(e.target.value)}
+                aria-label="Single replay symbol"
+                className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
+              >
+                {instruments.map((i) => (
+                  <option key={i.symbol} value={i.symbol}>
+                    {i.symbol} ({i.category}, Lot {i.default_lot_size})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -327,6 +383,28 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
             </div>
           )}
 
+          {state.universe_sources && Object.keys(state.universe_sources).length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(state.universe_sources)
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([sym, src]) => {
+                  const isReal = src !== 'SYNTHETIC_SAMPLE';
+                  return (
+                    <span
+                      key={sym}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                        isReal
+                          ? 'bg-emerald-500/12 text-emerald-200 border-emerald-500/30'
+                          : 'bg-amber-500/12 text-amber-200 border-amber-500/30'
+                      }`}
+                    >
+                      {sym}: {isReal ? 'REAL' : 'SYNTH'}
+                    </span>
+                  );
+                })}
+            </div>
+          )}
+
           {state.snapshot && state.snapshot.total_steps > 0 && (
             <div className="h-1.5 rounded-full bg-white/6 overflow-hidden">
               <div className="h-full bg-indigo-500 transition-all duration-200" style={{ width: `${progress}%` }} />
@@ -361,7 +439,7 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
           {STRESS_SCENARIOS.map((sc) => {
             const Icon = scenarioIcon(sc.id);
             const active = state.mode === 'stress' && state.scenario === sc.id;
@@ -428,8 +506,16 @@ export function LabView({ state, onRefresh, onToast }: LabViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setAllRooms((v) => !v)}
+            className={`px-2 py-1 rounded-lg text-[10px] font-mono font-semibold border transition-colors ${
+              allRooms ? 'bg-amber-500/20 border-amber-500/40 text-amber-200' : 'bg-white/[0.04] border-white/10 text-zinc-300'
+            }`}
+          >
+            {allRooms ? 'All Rooms' : state.mode}
+          </button>
           <div className="flex flex-wrap gap-1">
-            {['ALL', 'ORDER', 'RISK', 'PRICING', 'AI', 'KILL_SWITCH', 'ENGINE', 'KITE'].map((cat) => (
+            {['ALL', 'ORDER', 'RISK', 'EXIT', 'SCANNER', 'PHOENIX', 'DELIVERY', 'PRICING', 'AI', 'KILL_SWITCH', 'ENGINE', 'KITE'].map((cat) => (
               <button
                 key={cat}
                 onClick={() => {

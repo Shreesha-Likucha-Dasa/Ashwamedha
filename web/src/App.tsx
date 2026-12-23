@@ -93,16 +93,27 @@ export function App() {
     selection_mode: SelectionMode,
     manual_strategy: StrategyID,
     product: ProductType,
-    expiry_mode?: 'auto_roll' | 'nearest' | 'next'
+    expiry_mode?: 'auto_roll' | 'nearest' | 'next',
+    scanner_enabled?: boolean
   ) => {
     try {
       const next = await apiFetch<DashboardState>('/api/strategy/control', {
         method: 'POST',
-        body: JSON.stringify({ selection_mode, manual_strategy, product, expiry_mode }),
+        body: JSON.stringify({ selection_mode, manual_strategy, product, expiry_mode, scanner_enabled }),
       });
       setState(next);
     } catch (e) {
       pushToast('error', e instanceof Error ? e.message : 'Update failed');
+    }
+  };
+
+  const handleRunScan = async () => {
+    try {
+      await apiFetch('/api/scanner/run', { method: 'POST' });
+      pushToast('success', 'NIFTY 50 2-stage scan completed.');
+      fetchState();
+    } catch (e) {
+      pushToast('error', e instanceof Error ? e.message : 'Scan failed');
     }
   };
 
@@ -190,6 +201,7 @@ export function App() {
             onSwitchMode={handleSwitchMode}
             onSwitchUnderlying={handleSwitchUnderlying}
             onUpdateControl={handleUpdateControl}
+            onRunScan={handleRunScan}
             onTripKillSwitch={handleTripKill}
             onResetKillSwitch={handleResetKill}
             onClearMode={handleClearMode}
@@ -200,7 +212,7 @@ export function App() {
           <AIBrainView state={state} onRefresh={fetchState} onToast={pushToast} />
         )}
         {tab === 'lab' && (
-          <LabView state={state} onRefresh={fetchState} onToast={pushToast} />
+          <LabView state={state} instruments={instruments} onRefresh={fetchState} onToast={pushToast} />
         )}
         {tab === 'journal' && <JournalView />}
         {tab === 'settings' && (

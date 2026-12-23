@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,12 +29,50 @@ import (
 	"kite-edge/internal/store"
 )
 
+const (
+	pinMaxAttempts = 5
+	pinLockoutDur  = 15 * time.Minute
+)
+
+type ipAttemptState struct {
+	fails       int
+	lockedUntil time.Time
+}
+
+// isAllowedOrigin restricts WebSocket and CORS origins strictly to same-host, loopback, or .ts.net.
+func isAllowedOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	oHost := strings.ToLower(u.Hostname())
+	reqHost := strings.ToLower(r.Host)
+	if h, _, err := net.SplitHostPort(reqHost); err == nil {
+		reqHost = h
+	}
+	if oHost == reqHost {
+		return true
+	}
+	if oHost == "localhost" || oHost == "127.0.0.1" || oHost == "::1" {
+		return true
+	}
+	if strings.HasSuffix(oHost, ".ts.net") {
+		return true
+	}
+	return false
+}
+
 var wsUpgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: isAllowedOrigin,
 }
 
 // Server mounts all REST & WebSocket endpoints plus the embedded React PWA.
 type Server struct {
+	mu         sync.RWMutex
 	paths      config.Paths
 	cfgMgr     *config.Manager
 	store      *store.Store
@@ -39,17 +80,86 @@ type Server struct {
 	engine     *engine.Engine
 	pin        string
 	staticFS   fs.FS
+
+	authMu      sync.Mutex
+	authAttempt map[string]*ipAttemptState
+	nowFn       func() time.Time
 }
 
 func NewServer(paths config.Paths, cfgMgr *config.Manager, st *store.Store, kc *kite.Client, eng *engine.Engine, pin string, staticFS fs.FS) *Server {
 	return &Server{
-		paths:      paths,
-		cfgMgr:     cfgMgr,
-		store:      st,
-		kiteClient: kc,
-		engine:     eng,
-		pin:        pin,
-		staticFS:   staticFS,
+		paths:       paths,
+		cfgMgr:      cfgMgr,
+		store:       st,
+		kiteClient:  kc,
+		engine:      eng,
+		pin:         pin,
+		staticFS:    staticFS,
+		authAttempt: make(map[string]*ipAttemptState),
+		nowFn:       time.Now,
+	}
+}
+
+func (s *Server) getPin() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pin
+}
+
+func (s *Server) setPin(pin string) {
+	s.mu.Lock()
+	s.pin = strings.TrimSpace(pin)
+	s.mu.Unlock()
+}
+
+func (s *Server) getStore() *store.Store {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.store
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func (s *Server) checkPinLockout(ip string) (locked bool, retryAfterSec int) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	st, ok := s.authAttempt[ip]
+	if !ok {
+		return false, 0
+	}
+	now := s.nowFn()
+	if !st.lockedUntil.IsZero() {
+		if now.Before(st.lockedUntil) {
+			return true, int(st.lockedUntil.Sub(now).Seconds()) + 1
+		}
+		// Lockout elapsed — reset cleanly.
+		st.fails = 0
+		st.lockedUntil = time.Time{}
+	}
+	return false, 0
+}
+
+func (s *Server) recordPinResult(ip string, ok bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if ok {
+		delete(s.authAttempt, ip)
+		return
+	}
+	st := s.authAttempt[ip]
+	if st == nil {
+		st = &ipAttemptState{}
+		s.authAttempt[ip] = st
+	}
+	st.fails++
+	if st.fails >= pinMaxAttempts {
+		st.lockedUntil = s.nowFn().Add(pinLockoutDur)
 	}
 }
 
@@ -65,6 +175,12 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /api/auth/verify", func(w http.ResponseWriter, r *http.Request) {
+		ip := s.clientIP(r)
+		if locked, retrySec := s.checkPinLockout(ip); locked {
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("Too many failed PIN attempts. Locked out for %d minutes.", max(1, retrySec/60)))
+			return
+		}
 		var body struct {
 			Pin string `json:"pin"`
 		}
@@ -74,9 +190,11 @@ func (s *Server) Handler() http.Handler {
 			candidate = extractToken(r)
 		}
 		if s.verifyToken(candidate) {
+			s.recordPinResult(ip, true)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 		}
+		s.recordPinResult(ip, false)
 		writeJSONError(w, http.StatusUnauthorized, "Invalid Access PIN / Bearer token.")
 	})
 
@@ -97,6 +215,36 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/instruments", auth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, instruments.All)
+	}))
+
+	mux.HandleFunc("GET /api/scanner", auth(func(w http.ResponseWriter, r *http.Request) {
+		st := s.engine.State(r.Context(), false)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enabled":    st.ScannerEnabled,
+			"candidates": st.ScannerCandidates,
+		})
+	}))
+
+	mux.HandleFunc("POST /api/scanner/run", auth(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		cands := s.engine.RunScanner(ctx)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"candidates": cands,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/phoenix", auth(func(w http.ResponseWriter, r *http.Request) {
+		mode := models.ExecutionMode(strings.TrimSpace(r.URL.Query().Get("mode")))
+		if mode == "" {
+			mode = s.engine.State(r.Context(), false).Mode
+		}
+		list, err := s.getStore().ListPhoenixCyclesByMode(mode)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
 	}))
 
 	mux.HandleFunc("POST /api/underlying", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +296,8 @@ func (s *Server) Handler() http.Handler {
 			Date            string                `json:"date"`
 			FromDate        string                `json:"from_date"`
 			ToDate          string                `json:"to_date"`
+			ReplayScope     string                `json:"replay_scope"`
+			Symbols         []string              `json:"symbols"`
 			Speed           int                   `json:"speed"`
 			AIMode          models.AIMode         `json:"ai_mode"`
 			Scenario        models.StressScenario `json:"scenario"`
@@ -179,7 +329,15 @@ func (s *Server) Handler() http.Handler {
 				}
 				candles = c
 			}
-			if err := s.engine.StartReplay(r.Context(), fromDate, toDate, body.Speed, body.AIMode, candles, body.ResetKillSwitch); err != nil {
+			scope := strings.TrimSpace(body.ReplayScope)
+			if scope == "" {
+				if body.CSVPath != "" {
+					scope = "single"
+				} else {
+					scope = "universe"
+				}
+			}
+			if err := s.engine.StartReplayWithScope(r.Context(), fromDate, toDate, body.Speed, body.AIMode, candles, body.ResetKillSwitch, scope, body.Symbols); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -194,7 +352,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/system/clear", auth(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Scope string `json:"scope"` // live-dry, replay, stress, all
+			Scope string `json:"scope"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
 		scope := strings.TrimSpace(body.Scope)
@@ -211,7 +369,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/sim/control", auth(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Action string `json:"action"` // pause, resume, step, stop, speed
+			Action string `json:"action"`
 			Speed  int    `json:"speed"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
@@ -242,14 +400,23 @@ func (s *Server) Handler() http.Handler {
 			ManualStrategy models.StrategyID    `json:"manual_strategy"`
 			Product        models.ProductType   `json:"product"`
 			ExpiryMode     string               `json:"expiry_mode"`
+			ScannerEnabled *bool                `json:"scanner_enabled"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "Invalid strategy payload.")
 			return
 		}
+		cfg := s.cfgMgr.Get()
+		changed := false
 		if body.ExpiryMode == "auto_roll" || body.ExpiryMode == "nearest" || body.ExpiryMode == "next" {
-			cfg := s.cfgMgr.Get()
 			cfg.ExpiryMode = body.ExpiryMode
+			changed = true
+		}
+		if body.ScannerEnabled != nil {
+			cfg.ScannerEnabled = *body.ScannerEnabled
+			changed = true
+		}
+		if changed {
 			_, _ = s.cfgMgr.Update(cfg)
 		}
 		if err := s.engine.SetControl(body.SelectionMode, body.ManualStrategy, body.Product); err != nil {
@@ -281,7 +448,14 @@ func (s *Server) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("GET /api/ai/regimes", auth(func(w http.ResponseWriter, r *http.Request) {
-		list, err := s.store.ListRegimes(50)
+		modeStr := strings.TrimSpace(r.URL.Query().Get("mode"))
+		var list []models.RegimeDecision
+		var err error
+		if modeStr == "live-dry" || modeStr == "replay" || modeStr == "stress" {
+			list, err = s.getStore().ListRegimesByMode(models.ExecutionMode(modeStr), 50)
+		} else {
+			list, err = s.getStore().ListRegimes(50)
+		}
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -303,17 +477,18 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/journal", auth(func(w http.ResponseWriter, r *http.Request) {
 		modeFilter := strings.TrimSpace(r.URL.Query().Get("mode"))
+		stStore := s.getStore()
 		var trades []models.ClosedTrade
 		var orders []models.OrderRecord
 		if modeFilter == "live-dry" || modeFilter == "replay" || modeFilter == "stress" {
 			m := models.ExecutionMode(modeFilter)
-			trades, _ = s.store.ListClosedTradesByMode(m, 300)
-			orders, _ = s.store.ListOrdersByMode(m, 200)
+			trades, _ = stStore.ListClosedTradesByMode(m, 300)
+			orders, _ = stStore.ListOrdersByMode(m, 200)
 		} else {
-			trades, _ = s.store.ListClosedTrades(300)
-			orders, _ = s.store.ListOrders(200)
+			trades, _ = stStore.ListClosedTrades(300)
+			orders, _ = stStore.ListOrders(200)
 		}
-		reports, _ := s.store.ListReports(30)
+		reports, _ := stStore.ListReports(30)
 		st := s.engine.State(r.Context(), false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"trades":    trades,
@@ -333,10 +508,11 @@ func (s *Server) Handler() http.Handler {
 		if offset < 0 {
 			offset = 0
 		}
+		mode := strings.TrimSpace(q.Get("mode"))
 		category := strings.ToUpper(strings.TrimSpace(q.Get("category")))
 		level := strings.ToUpper(strings.TrimSpace(q.Get("level")))
 		search := strings.TrimSpace(q.Get("q"))
-		events, total, err := s.store.QueryEvents(limit, offset, category, level, search)
+		events, total, err := s.getStore().QueryEventsByMode(mode, limit, offset, category, level, search)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -351,7 +527,8 @@ func (s *Server) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("POST /api/events/clear", auth(func(w http.ResponseWriter, r *http.Request) {
-		if err := s.store.ClearEvents(); err != nil {
+		mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+		if err := s.getStore().ClearEventsByMode(mode); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -359,7 +536,8 @@ func (s *Server) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("DELETE /api/events", auth(func(w http.ResponseWriter, r *http.Request) {
-		if err := s.store.ClearEvents(); err != nil {
+		mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+		if err := s.getStore().ClearEventsByMode(mode); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -367,7 +545,7 @@ func (s *Server) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("GET /api/events/export", auth(func(w http.ResponseWriter, r *http.Request) {
-		events, err := s.store.ListAllEventsAsc()
+		events, err := s.getStore().ListAllEventsAsc()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -376,7 +554,7 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 		for _, ev := range events {
-			line := fmt.Sprintf("%s  [%-5s] [%-11s] %s", clock.FormatIST(ev.Timestamp), ev.Level, ev.Category, ev.Message)
+			line := fmt.Sprintf("%s  [%-8s] [%-5s] [%-11s] %s", clock.FormatIST(ev.Timestamp), ev.Mode, ev.Level, ev.Category, ev.Message)
 			if ev.Data != "" {
 				line += " | " + ev.Data
 			}
@@ -394,21 +572,14 @@ func (s *Server) Handler() http.Handler {
 		st.DoctorRaw = raw
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":      false,
-				"error":   err.Error(),
-				"raw":     raw,
-				"parsed":  parsed,
-				"session": st,
+				"ok": false, "error": err.Error(), "raw": raw, "parsed": parsed, "session": st,
 			})
 			return
 		}
 		st.Connected = true
 		st.StatusMessage = "Doctor passed"
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"raw":     raw,
-			"parsed":  parsed,
-			"session": st,
+			"ok": true, "raw": raw, "parsed": parsed, "session": st,
 		})
 	}))
 
@@ -425,7 +596,6 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"message": msg})
 	}))
 
-	// WebSocket-to-PTY bridge for `kite auth login`.
 	mux.HandleFunc("GET /api/kite/login-ws", func(w http.ResponseWriter, r *http.Request) {
 		if !s.verifyToken(extractToken(r)) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -441,7 +611,6 @@ func (s *Server) Handler() http.Handler {
 		})
 	})
 
-	// Real-time dashboard update notifications WebSocket.
 	mux.HandleFunc("GET /api/ws", func(w http.ResponseWriter, r *http.Request) {
 		if !s.verifyToken(extractToken(r)) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -480,9 +649,8 @@ func (s *Server) Handler() http.Handler {
 		}
 	})
 
-	// Full backup export (.tar.gz).
 	mux.HandleFunc("GET /api/system/export", auth(func(w http.ResponseWriter, r *http.Request) {
-		_ = s.store.Checkpoint()
+		_ = s.getStore().Checkpoint()
 		filename := fmt.Sprintf("kite-edge-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
 		w.Header().Set("Content-Type", "application/gzip")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
@@ -491,7 +659,8 @@ func (s *Server) Handler() http.Handler {
 		}
 	}))
 
-	// Full backup import/restore (.tar.gz).
+	// Safe SQLite backup restore (v2 fix 1D.1):
+	// Stop engine -> close store -> remove -wal/-shm -> extract to staging dir -> atomic swap -> reopen -> reload cfg & PIN.
 	mux.HandleFunc("POST /api/system/import", auth(func(w http.ResponseWriter, r *http.Request) {
 		s.engine.StopLoop()
 		var reader io.Reader
@@ -511,7 +680,8 @@ func (s *Server) Handler() http.Handler {
 		} else {
 			reader = io.LimitReader(r.Body, 200*1024*1024)
 		}
-		tmpFile, err := os.CreateTemp(s.paths.DataDir, "restore-*.tar.gz")
+
+		tmpFile, err := os.CreateTemp(filepath.Dir(s.paths.DataDir), "restore-*.tar.gz")
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -525,24 +695,65 @@ func (s *Server) Handler() http.Handler {
 		}
 		_ = tmpFile.Close()
 
+		// Extract into staging directory first so a bad archive never corrupts live data.
+		stageDir, err := os.MkdirTemp(filepath.Dir(s.paths.DataDir), "kiteedge-stage-*")
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		defer os.RemoveAll(stageDir)
+
 		rf, err := os.Open(tmpPath)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		defer rf.Close()
-		if err := store.ImportDataDir(s.paths.DataDir, rf); err != nil {
+		if err := store.ImportDataDir(stageDir, rf); err != nil {
+			_ = rf.Close()
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		_ = rf.Close()
+
+		// Close SQLite cleanly and purge stale WAL/SHM before swapping files.
+		s.mu.Lock()
+		oldStore := s.store
+		_ = oldStore.Checkpoint()
+		_ = oldStore.Close()
+		_ = os.Remove(s.paths.DBPath + "-wal")
+		_ = os.Remove(s.paths.DBPath + "-shm")
+
+		if err := copyStageToDataDir(stageDir, s.paths.DataDir); err != nil {
+			// Attempt recovery reopen of existing store before returning error.
+			if reopened, rerr := store.Open(s.paths.DBPath); rerr == nil {
+				s.store = reopened
+				s.engine.ReplaceStore(reopened)
+			}
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to swap restored files: %v", err))
+			return
+		}
+		reopened, err := store.Open(s.paths.DBPath)
+		if err != nil {
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("Restored files, but failed to reopen SQLite: %v", err))
+			return
+		}
+		s.store = reopened
+		s.mu.Unlock()
+
 		_ = s.cfgMgr.Load()
+		s.engine.ReplaceStore(reopened)
+		// Reload PIN atomically from restored <data-dir>/access_pin!
+		if newPin, perr := config.LoadOrGeneratePin(s.paths); perr == nil && newPin != "" {
+			s.setPin(newPin)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
-			"message": "Backup restored into data directory. Refresh or restart kite-edge to reload all SQLite tables.",
+			"message": "Backup restored safely (SQLite closed/reopened, settings & Access PIN reloaded).",
 		})
 	}))
 
-	// Embedded React PWA SPA catch-all.
 	spa := spaHandler(s.staticFS)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -555,11 +766,55 @@ func (s *Server) Handler() http.Handler {
 	return corsMiddleware(mux)
 }
 
+func copyStageToDataDir(stageDir, dataDir string) error {
+	return filepath.Walk(stageDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(stageDir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		target := filepath.Join(dataDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		tmp := target + ".restore_tmp"
+		src, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+		dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := dst.Close(); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return os.Rename(tmp, target)
+	})
+}
+
 func (s *Server) verifyToken(token string) bool {
-	if s.pin == "" {
+	pin := s.getPin()
+	if pin == "" {
 		return true
 	}
-	return token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.pin)) == 1
+	return token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(pin)) == 1
 }
 
 func extractToken(r *http.Request) string {
@@ -586,12 +841,17 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" {
+		if origin != "" && isAllowedOrigin(r) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
+			if origin != "" && !isAllowedOrigin(r) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

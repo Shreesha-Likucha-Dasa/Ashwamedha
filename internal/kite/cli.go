@@ -12,23 +12,49 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"kite-edge/internal/clock"
 	"kite-edge/internal/models"
 )
+
+const (
+	MaxQuoteBatchSize  = 450
+	MaxOrderModifies   = 25
+	minQuotePaceWindow = time.Second
+)
+
+// OrderStatusResult captures the parsed response of `kite --json orders get <order_id>`.
+type OrderStatusResult struct {
+	OrderID       string  `json:"order_id"`
+	Status        string  `json:"status"` // OPEN, COMPLETE, REJECTED, CANCELLED, TRIGGER PENDING
+	FilledQty     int     `json:"filled_quantity"`
+	PendingQty    int     `json:"pending_quantity"`
+	AveragePrice  float64 `json:"average_price"`
+	StatusMessage string  `json:"status_message"`
+	Raw           string  `json:"-"`
+}
 
 // Client wraps the official statically linked Zerodha `kite` CLI binary via subprocess.
 // Hard Safety Lock: `--confirm` is NEVER appended unless unsafeLiveFlag AND allowLive() are BOTH true.
 type Client struct {
-	binaryPath     string
-	configPath     string
-	proxyURL       string
-	unsafeLiveFlag bool
-	allowLiveFn    func() bool
+	mu              sync.RWMutex
+	binaryPath      string
+	configPath      string
+	proxyURL        string
+	unsafeLiveFlag  bool
+	allowLiveFn     func() bool
+	expiredReason   string
+	expiredAtModTS  time.Time
+	quoteMu         sync.Mutex
+	lastQuoteCallAt time.Time
 }
 
 func (c *Client) SetProxyURL(proxyURL string) {
+	c.mu.Lock()
 	c.proxyURL = strings.TrimSpace(proxyURL)
+	c.mu.Unlock()
 }
 
 func NewClient(binaryPath, configPath string, unsafeLiveFlag bool, allowLiveFn func() bool) *Client {
@@ -46,6 +72,22 @@ func NewClient(binaryPath, configPath string, unsafeLiveFlag bool, allowLiveFn f
 	}
 }
 
+// SanitizeTag guarantees every Kite `--tag` is strictly 1-20 ASCII alphanumeric characters (no hyphens).
+func SanitizeTag(raw string) string {
+	var b strings.Builder
+	b.Grow(20)
+	for i := 0; i < len(raw) && b.Len() < 20; i++ {
+		ch := raw[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+		}
+	}
+	if b.Len() == 0 {
+		return "KITEEDGE"
+	}
+	return b.String()
+}
+
 // FindKiteBinary searches next to the running binary, inside dataDir, then PATH.
 func FindKiteBinary(dataDir string) string {
 	candidates := []string{}
@@ -56,9 +98,9 @@ func FindKiteBinary(dataDir string) string {
 	if dataDir != "" {
 		candidates = append(candidates, filepath.Join(dataDir, "kite"), filepath.Join(filepath.Dir(dataDir), "kite"))
 	}
-	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			return c
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
 		}
 	}
 	if p, err := exec.LookPath("kite"); err == nil {
@@ -82,6 +124,54 @@ func (c *Client) BinaryExists() bool {
 // EffectiveDryRun returns true unless BOTH the CLI --unsafe-live flag and runtime allow_live=true are enabled.
 func (c *Client) EffectiveDryRun() bool {
 	return !(c.unsafeLiveFlag && c.allowLiveFn())
+}
+
+// MarkSessionExpired flags the current token as expired until kite_config.json is refreshed.
+func (c *Client) MarkSessionExpired(reason string) {
+	var mod time.Time
+	if info, err := os.Stat(c.configPath); err == nil {
+		mod = info.ModTime()
+	}
+	c.mu.Lock()
+	c.expiredReason = strings.TrimSpace(reason)
+	c.expiredAtModTS = mod
+	c.mu.Unlock()
+}
+
+// ClearSessionExpired clears an expiry flag (called after fresh login or passing Doctor).
+func (c *Client) ClearSessionExpired() {
+	c.mu.Lock()
+	c.expiredReason = ""
+	c.expiredAtModTS = time.Time{}
+	c.mu.Unlock()
+}
+
+// SessionExpiredAlert returns the non-empty expiry alert if a TokenException / MissingSession occurred.
+func (c *Client) SessionExpiredAlert() string {
+	c.mu.RLock()
+	reason := c.expiredReason
+	modAt := c.expiredAtModTS
+	c.mu.RUnlock()
+	if reason == "" {
+		return ""
+	}
+	if info, err := os.Stat(c.configPath); err == nil && !modAt.IsZero() && info.ModTime().After(modAt) {
+		c.ClearSessionExpired()
+		return ""
+	}
+	return reason
+}
+
+func isTokenAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "tokenexception") ||
+		strings.Contains(lower, "missingsession") ||
+		strings.Contains(lower, "invalid token") ||
+		strings.Contains(lower, "incorrect `api_key` or `access_token`") ||
+		strings.Contains(lower, "session expired")
 }
 
 // BuildPlaceOrderArgs constructs the exact `kite orders place` invocation.
@@ -109,11 +199,7 @@ func (c *Client) BuildPlaceOrderArgs(intent models.OrderIntent) []string {
 		args = append(args, "--market-protection", "-1")
 	}
 	if intent.Tag != "" {
-		tag := intent.Tag
-		if len(tag) > 20 {
-			tag = tag[:20]
-		}
-		args = append(args, "--tag", tag)
+		args = append(args, "--tag", SanitizeTag(intent.Tag))
 	}
 	if c.EffectiveDryRun() {
 		args = append(args, "--dry-run")
@@ -186,6 +272,10 @@ func (c *Client) BuildCancelOrderArgs(orderID string) []string {
 }
 
 func (c *Client) Env() []string {
+	c.mu.RLock()
+	proxy := c.proxyURL
+	c.mu.RUnlock()
+
 	dataDir := filepath.Dir(c.configPath)
 	cacheDir := filepath.Join(dataDir, "kite_cache")
 	cfgHome := filepath.Join(dataDir, "kite_xdg_config")
@@ -197,14 +287,14 @@ func (c *Client) Env() []string {
 		"XDG_CACHE_HOME="+cacheDir,
 		"XDG_CONFIG_HOME="+cfgHome,
 	)
-	if c.proxyURL != "" {
+	if proxy != "" {
 		env = append(env,
-			"HTTPS_PROXY="+c.proxyURL,
-			"https_proxy="+c.proxyURL,
-			"HTTP_PROXY="+c.proxyURL,
-			"http_proxy="+c.proxyURL,
-			"ALL_PROXY="+c.proxyURL,
-			"all_proxy="+c.proxyURL,
+			"HTTPS_PROXY="+proxy,
+			"https_proxy="+proxy,
+			"HTTP_PROXY="+proxy,
+			"http_proxy="+proxy,
+			"ALL_PROXY="+proxy,
+			"all_proxy="+proxy,
 			"NO_PROXY=127.0.0.1,localhost",
 			"no_proxy=127.0.0.1,localhost",
 		)
@@ -229,7 +319,11 @@ func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
 		if msg == "" {
 			msg = err.Error()
 		}
-		return stdout.Bytes(), fmt.Errorf("kite %s: %s", strings.Join(args[:min(3, len(args))], " "), msg)
+		outErr := fmt.Errorf("kite %s: %s", strings.Join(args[:min(3, len(args))], " "), msg)
+		if isTokenAuthError(outErr) {
+			c.MarkSessionExpired("Kite token expired — click Login / Refresh Token")
+		}
+		return stdout.Bytes(), outErr
 	}
 	return stdout.Bytes(), nil
 }
@@ -251,6 +345,18 @@ func (c *Client) ReadLocalConfigInfo() (userID string, tokenPresent bool) {
 		tokenPresent = true
 	}
 	return userID, tokenPresent
+}
+
+// IsConfigStaleBefore6AMIST returns true if kite_config.json was last modified before today's 06:00 IST.
+// Zerodha Kite expires all access tokens daily around 06:00 IST.
+func IsConfigStaleBefore6AMIST(modTime, now time.Time) bool {
+	istNow := now.In(clock.IST)
+	cutoff := time.Date(istNow.Year(), istNow.Month(), istNow.Day(), 6, 0, 0, 0, clock.IST)
+	// Before 06:00 IST today, the previous reset happened at yesterday's 06:00 IST.
+	if istNow.Before(cutoff) {
+		cutoff = cutoff.AddDate(0, 0, -1)
+	}
+	return modTime.In(clock.IST).Before(cutoff)
 }
 
 func (c *Client) SessionStatus(ctx context.Context, now time.Time, runDoctor bool) models.KiteSessionStatus {
@@ -277,14 +383,29 @@ func (c *Client) SessionStatus(ctx context.Context, now time.Time, runDoctor boo
 		out, err := c.run(dctx, "--json", "doctor")
 		st.DoctorRaw = string(out)
 		if err != nil {
+			st.Connected = false
 			st.StatusMessage = "Doctor reported issue — refresh token"
 			return st
 		}
+		c.ClearSessionExpired()
 		st.Connected = true
 		st.StatusMessage = "Connected and verified"
 		return st
 	}
-	st.Connected = tokPresent
+
+	if alert := c.SessionExpiredAlert(); alert != "" {
+		st.Connected = false
+		st.StatusMessage = alert
+		return st
+	}
+	if info, err := os.Stat(c.configPath); err == nil {
+		if IsConfigStaleBefore6AMIST(info.ModTime(), now) {
+			st.Connected = false
+			st.StatusMessage = "Likely expired (pre-06:00 IST) — Refresh Token"
+			return st
+		}
+	}
+	st.Connected = true
 	st.StatusMessage = "Token present locally (click Doctor to verify live)"
 	return st
 }
@@ -294,19 +415,55 @@ func (c *Client) Doctor(ctx context.Context) (map[string]any, string, error) {
 	raw := string(out)
 	var parsed map[string]any
 	_ = json.Unmarshal(out, &parsed)
+	if err == nil {
+		c.ClearSessionExpired()
+	}
 	return parsed, raw, err
 }
 
 func (c *Client) MarketQuote(ctx context.Context, instruments ...string) (map[string]models.Quote, error) {
+	return c.MarketQuoteBatched(ctx, instruments...)
+}
+
+// MarketQuoteBatched chunks instruments into <= 450 per CLI invocation and paces calls <= 1 req/sec.
+func (c *Client) MarketQuoteBatched(ctx context.Context, instruments ...string) (map[string]models.Quote, error) {
 	if len(instruments) == 0 {
 		return map[string]models.Quote{}, nil
 	}
-	args := append([]string{"--json", "market", "quote"}, instruments...)
-	out, err := c.run(ctx, args...)
-	if err != nil {
-		return nil, err
+	merged := make(map[string]models.Quote, len(instruments))
+	for start := 0; start < len(instruments); start += MaxQuoteBatchSize {
+		end := min(len(instruments), start+MaxQuoteBatchSize)
+		batch := instruments[start:end]
+
+		c.quoteMu.Lock()
+		wait := minQuotePaceWindow - time.Since(c.lastQuoteCallAt)
+		if wait > 0 && !c.lastQuoteCallAt.IsZero() {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				c.quoteMu.Unlock()
+				return merged, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		c.lastQuoteCallAt = time.Now()
+		c.quoteMu.Unlock()
+
+		args := append([]string{"--json", "market", "quote"}, batch...)
+		out, err := c.run(ctx, args...)
+		if err != nil {
+			return merged, err
+		}
+		parsed, perr := parseMarketQuotes(out, batch)
+		if perr != nil {
+			return merged, perr
+		}
+		for k, v := range parsed {
+			merged[k] = v
+		}
 	}
-	return parseMarketQuotes(out, instruments)
+	return merged, nil
 }
 
 func parseMarketQuotes(raw []byte, instruments []string) (map[string]models.Quote, error) {
@@ -323,18 +480,18 @@ func parseMarketQuotes(raw []byte, instruments []string) (map[string]models.Quot
 	res := make(map[string]models.Quote, len(rawMap))
 	for k, v := range rawMap {
 		var item struct {
-			LastPrice  float64 `json:"last_price"`
-			Volume     int64   `json:"volume"`
-			OI         int64   `json:"oi"`
-			OHLC       struct {
+			LastPrice float64 `json:"last_price"`
+			Volume    int64   `json:"volume"`
+			OI        int64   `json:"oi"`
+			OHLC      struct {
 				Open  float64 `json:"open"`
 				High  float64 `json:"high"`
 				Low   float64 `json:"low"`
 				Close float64 `json:"close"`
 			} `json:"ohlc"`
 			Depth struct {
-				Buy  []struct{ Price float64 `json:"price"` } `json:"buy"`
-				Sell []struct{ Price float64 `json:"price"` } `json:"sell"`
+				Buy  []models.DepthLevel `json:"buy"`
+				Sell []models.DepthLevel `json:"sell"`
 			} `json:"depth"`
 		}
 		if err := json.Unmarshal(v, &item); err != nil {
@@ -347,6 +504,14 @@ func parseMarketQuotes(raw []byte, instruments []string) (map[string]models.Quot
 		}
 		if len(item.Depth.Sell) > 0 && item.Depth.Sell[0].Price > 0 {
 			ask = item.Depth.Sell[0].Price
+		}
+		buyDepth := item.Depth.Buy
+		if len(buyDepth) > 5 {
+			buyDepth = buyDepth[:5]
+		}
+		sellDepth := item.Depth.Sell
+		if len(sellDepth) > 5 {
+			sellDepth = sellDepth[:5]
 		}
 		exch, sym, _ := strings.Cut(k, ":")
 		res[k] = models.Quote{
@@ -362,6 +527,8 @@ func parseMarketQuotes(raw []byte, instruments []string) (map[string]models.Quot
 			Close:      item.OHLC.Close,
 			Volume:     item.Volume,
 			OI:         item.OI,
+			BuyDepth:   buyDepth,
+			SellDepth:  sellDepth,
 		}
 	}
 	return res, nil
@@ -434,13 +601,15 @@ func (c *Client) OrderCharges(ctx context.Context, orders []map[string]any) (mod
 	}
 	var parsed []struct {
 		Charges struct {
-			TransactionTax     float64 `json:"transaction_tax"`
-			ExchangeTurnover   float64 `json:"exchange_turnover_charge"`
-			SEBITurnover       float64 `json:"sebi_turnover_charge"`
-			StampDuty          float64 `json:"stamp_duty"`
-			Brokerage          float64 `json:"brokerage"`
-			GST                struct{ Total float64 `json:"total"` } `json:"gst"`
-			Total              float64 `json:"total"`
+			TransactionTax   float64 `json:"transaction_tax"`
+			ExchangeTurnover float64 `json:"exchange_turnover_charge"`
+			SEBITurnover     float64 `json:"sebi_turnover_charge"`
+			StampDuty        float64 `json:"stamp_duty"`
+			Brokerage        float64 `json:"brokerage"`
+			GST              struct {
+				Total float64 `json:"total"`
+			} `json:"gst"`
+			Total float64 `json:"total"`
 		} `json:"charges"`
 	}
 	if err := json.Unmarshal(out, &parsed); err == nil && len(parsed) > 0 {
@@ -479,7 +648,7 @@ type InstrumentMatch struct {
 
 func (c *Client) SearchInstruments(ctx context.Context, query, exchange string, limit int) ([]InstrumentMatch, error) {
 	if limit < 0 {
-		limit = 0 // 0 means "return all matches" in kite-cli
+		limit = 0
 	}
 	args := []string{"--json", "market", "search", query, "--limit", strconv.Itoa(limit)}
 	if exchange != "" {
@@ -571,7 +740,7 @@ func (c *Client) HistoricalCandles(ctx context.Context, instrumentToken, interva
 func parseKiteTimestamp(s string) (time.Time, error) {
 	layouts := []string{
 		time.RFC3339,
-		"2006-01-02T15:04:05-0700", // Official kite-cli format: 2026-12-22T09:15:00+0530
+		"2006-01-02T15:04:05-0700",
 		"2006-01-02 15:04:05",
 		"2006-01-02 15:04",
 	}
@@ -583,12 +752,85 @@ func parseKiteTimestamp(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unrecognized kite timestamp %q", s)
 }
 
+func parseOrderID(raw []byte) string {
+	var env struct {
+		OrderID string `json:"order_id"`
+		Data    struct {
+			OrderID string `json:"order_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err == nil {
+		if env.OrderID != "" {
+			return env.OrderID
+		}
+		if env.Data.OrderID != "" {
+			return env.Data.OrderID
+		}
+	}
+	return ""
+}
+
 // PlaceOrder executes `kite --json orders place` (dry-run preview unless both safety gates are enabled).
-func (c *Client) PlaceOrder(ctx context.Context, intent models.OrderIntent) (preview string, dryRun bool, err error) {
+func (c *Client) PlaceOrder(ctx context.Context, intent models.OrderIntent) (orderID, preview string, dryRun bool, err error) {
 	dryRun = c.EffectiveDryRun()
 	args := c.BuildPlaceOrderArgs(intent)
 	out, err := c.run(ctx, args...)
-	return string(out), dryRun, err
+	if err != nil {
+		return "", string(out), dryRun, err
+	}
+	return parseOrderID(out), string(out), dryRun, nil
+}
+
+// GetOrderStatus calls `kite --json orders get <order_id>` to verify actual fill completion/rejection.
+func (c *Client) GetOrderStatus(ctx context.Context, orderID string) (OrderStatusResult, error) {
+	out, err := c.run(ctx, "--json", "orders", "get", orderID)
+	res := OrderStatusResult{OrderID: orderID, Raw: string(out)}
+	if err != nil {
+		return res, err
+	}
+	var env struct {
+		Data   OrderStatusResult   `json:"data"`
+		Orders []OrderStatusResult `json:"orders"`
+		Status string              `json:"status"`
+	}
+	if jerr := json.Unmarshal(out, &env); jerr == nil {
+		if env.Data.Status != "" {
+			res = env.Data
+			res.Raw = string(out)
+			return res, nil
+		}
+		if len(env.Orders) > 0 {
+			res = env.Orders[len(env.Orders)-1]
+			res.Raw = string(out)
+			return res, nil
+		}
+	}
+	var direct OrderStatusResult
+	if jerr := json.Unmarshal(out, &direct); jerr == nil && direct.Status != "" {
+		direct.Raw = string(out)
+		return direct, nil
+	}
+	var arr []OrderStatusResult
+	if jerr := json.Unmarshal(out, &arr); jerr == nil && len(arr) > 0 {
+		last := arr[len(arr)-1]
+		last.Raw = string(out)
+		return last, nil
+	}
+	return res, fmt.Errorf("unexpected orders get response for %s", orderID)
+}
+
+// ModifyOrder wraps `kite --json orders modify` (respecting the Dry-Run double lock).
+func (c *Client) ModifyOrder(ctx context.Context, orderID string, price float64, qty int) (string, error) {
+	args := c.BuildModifyOrderArgs(orderID, price, qty)
+	out, err := c.run(ctx, args...)
+	return string(out), err
+}
+
+// CancelOrder wraps `kite --json orders cancel` (respecting the Dry-Run double lock).
+func (c *Client) CancelOrder(ctx context.Context, orderID string) (string, error) {
+	args := c.BuildCancelOrderArgs(orderID)
+	out, err := c.run(ctx, args...)
+	return string(out), err
 }
 
 // PlaceGTTPreview executes `kite --json gtt place` (dry-run unless both safety gates are enabled).
@@ -622,5 +864,6 @@ func (c *Client) ResolveMatches(ctx context.Context, symbol string, limit int) (
 
 func (c *Client) Logout(ctx context.Context) error {
 	_, err := c.run(ctx, "--json", "auth", "logout")
+	c.ClearSessionExpired()
 	return err
 }

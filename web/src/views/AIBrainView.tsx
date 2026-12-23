@@ -13,12 +13,14 @@ interface AIBrainViewProps {
 
 export function AIBrainView({ state, onRefresh, onToast }: AIBrainViewProps) {
   const [regimes, setRegimes] = useState<RegimeDecision[]>([]);
+  const [allRooms, setAllRooms] = useState(false);
   const [checking, setChecking] = useState(false);
   const [auditing, setAuditing] = useState(false);
 
   const load = async () => {
     try {
-      const list = await apiFetch<RegimeDecision[]>('/api/ai/regimes');
+      const qs = allRooms ? '' : `?mode=${encodeURIComponent(state.mode)}`;
+      const list = await apiFetch<RegimeDecision[]>(`/api/ai/regimes${qs}`);
       setRegimes(list);
     } catch {
       // ignore transient errors
@@ -27,7 +29,7 @@ export function AIBrainView({ state, onRefresh, onToast }: AIBrainViewProps) {
 
   useEffect(() => {
     load();
-  }, [state.regime?.id]);
+  }, [state.regime?.id, state.mode, allRooms]);
 
   const runCheck = async () => {
     setChecking(true);
@@ -214,7 +216,15 @@ export function AIBrainView({ state, onRefresh, onToast }: AIBrainViewProps) {
 
       {/* Decision Timeline */}
       <section className="glass-card rounded-2xl p-5 space-y-3">
-        <h3 className="text-sm font-semibold text-white">Decision Timeline</h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-white">Decision Timeline ({allRooms ? 'All Rooms' : state.mode})</h3>
+          <button
+            onClick={() => setAllRooms((v) => !v)}
+            className="rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 px-2.5 py-1 text-[11px] font-medium text-zinc-200"
+          >
+            {allRooms ? `Filter: ${state.mode} only` : 'Show All Rooms'}
+          </button>
+        </div>
         {regimes.length === 0 ? (
           <p className="text-xs text-zinc-500 py-4">Timeline will populate as the AI supervisor scans the market.</p>
         ) : (

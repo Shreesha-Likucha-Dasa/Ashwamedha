@@ -41,7 +41,7 @@ func (s *Supervisor) Classify(ctx context.Context, snap *models.MarketSnapshot, 
 	}
 
 	if mode == models.AIModeMock {
-		dec := EvaluateMock(snap, now)
+		dec := EvaluateMockWithEnabled(snap, cfg.EnabledStrategies, now)
 		s.persistRegimeFile(dec)
 		return dec
 	}
@@ -85,32 +85,42 @@ func activeModel(cfg models.Settings) string {
 	return cfg.GeminiModel
 }
 
-func buildPrompt(snap *models.MarketSnapshot) string {
+func buildPrompt(snap *models.MarketSnapshot, enabled map[string]bool) string {
 	if snap == nil {
 		return "No market data is available yet. Return NO_TRADE_HAZARD with strategy S0 and allow_new_entries false."
 	}
+	enabledList := make([]string, 0, len(models.AllStrategyIDs))
+	for _, id := range models.AllStrategyIDs {
+		if enabled == nil || enabled[string(id)] || id == models.StrategyS0 {
+			enabledList = append(enabledList, string(id))
+		}
+	}
 	payload := map[string]any{
-		"timestamp_ist": clock.FormatIST(snap.Timestamp),
-		"underlying":    snap.Underlying,
-		"spot":          snap.Spot,
-		"spot_open":     snap.SpotOpen,
-		"spot_high":     snap.SpotHigh,
-		"spot_low":      snap.SpotLow,
-		"vwap":          snap.VWAP,
-		"orb_high":      snap.ORBHigh,
-		"orb_low":       snap.ORBLow,
-		"india_vix":     snap.VIX,
-		"vix_open":      snap.VIXOpen,
-		"atr15":         snap.ATR15,
-		"dte":           snap.DTE,
-		"source":        snap.Source,
+		"timestamp_ist":      clock.FormatIST(snap.Timestamp),
+		"underlying":         snap.Underlying,
+		"spot":               snap.Spot,
+		"spot_open":          snap.SpotOpen,
+		"spot_high":          snap.SpotHigh,
+		"spot_low":           snap.SpotLow,
+		"vwap":               snap.VWAP,
+		"orb_high":           snap.ORBHigh,
+		"orb_low":            snap.ORBLow,
+		"india_vix":          snap.VIX,
+		"vix_open":           snap.VIXOpen,
+		"atr15":              snap.ATR15,
+		"trend_7d_pct":       snap.Trend7DPct,
+		"trading_dte":        snap.TradingDTE,
+		"enabled_strategies": enabledList,
+		"source":             snap.Source,
 	}
 	raw, _ := json.MarshalIndent(payload, "", "  ")
-	return fmt.Sprintf(`You are an asynchronous risk & market regime supervisor for an Indian index options engine (KiteEdge).
-You NEVER place orders. Classify the current market snapshot into a single strict JSON object matching this schema:
+	return fmt.Sprintf(`You are an asynchronous macro regime & risk supervisor for an Indian options engine (KiteEdge v2).
+You NEVER place orders. Your job is strictly to classify the macro market regime, set allow_new_entries & risk_multiplier, and suggest the best enabled strategy from the primary playbook (P1-P5) first (fall back to enabled S1-S3 only if no primary strategy fits, or S0 on hazard).
+
+Return a single strict JSON object matching this schema:
 {
   "regime": "RANGE_BOUND" | "VOLATILITY_EXPANSION" | "TRENDING" | "NO_TRADE_HAZARD",
-  "strategy": "S0" | "S1" | "S2" | "S3",
+  "strategy": "P1" | "P2" | "P3" | "P4" | "P5" | "S0" | "S1" | "S2" | "S3",
   "direction": "NEUTRAL" | "BULLISH" | "BEARISH",
   "conviction": 0-100 integer,
   "risk_multiplier": 0.0 | 0.5 | 1.0,
@@ -118,10 +128,10 @@ You NEVER place orders. Classify the current market snapshot into a single stric
   "reasoning": "1-2 concise plain-English sentences explaining the choice",
   "key_risks": ["short risk 1", "short risk 2"]
 }
-Mapping rules:
-- RANGE_BOUND -> S1 (Hedged Iron Fly)
-- VOLATILITY_EXPANSION -> S2 (Long Straddle Breakout)
-- TRENDING -> S3 (Directional Credit Spread)
+Primary playbook guide (prefer enabled P1-P5 over legacy S1-S3):
+- RANGE_BOUND -> P1 (7-DTE short ATM +40%% PT) or P5 (CFG_120251 DTE-20 cheap vol), else S1
+- VOLATILITY_EXPANSION -> P2 (Long Phoenix-8) or P5 / P3, else S2
+- TRENDING -> P3 (bullish CE long 7-DTE) / P4 (bearish CE short 7-DTE) / P2, else S3
 - NO_TRADE_HAZARD -> S0 (Cash, allow_new_entries=false, risk_multiplier=0.0)
 Return ONLY valid JSON with no markdown fences.
 
@@ -137,7 +147,7 @@ func (s *Supervisor) callGemini(ctx context.Context, snap *models.MarketSnapshot
 	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, cfg.GeminiAPIKey)
 	body := map[string]any{
 		"contents": []map[string]any{{
-			"parts": []map[string]string{{"text": buildPrompt(snap)}},
+			"parts": []map[string]string{{"text": buildPrompt(snap, cfg.EnabledStrategies)}},
 		}},
 		"generationConfig": map[string]any{
 			"temperature":      0.1,
@@ -190,7 +200,7 @@ func (s *Supervisor) callClaude(ctx context.Context, snap *models.MarketSnapshot
 		"model":      model,
 		"max_tokens": 512,
 		"messages": []map[string]string{
-			{"role": "user", "content": buildPrompt(snap)},
+			{"role": "user", "content": buildPrompt(snap, cfg.EnabledStrategies)},
 		},
 	}
 	rawBody, _ := json.Marshal(body)
@@ -245,9 +255,7 @@ func parseStrictDecision(text string) (models.RegimeDecision, error) {
 	default:
 		return models.RegimeDecision{}, fmt.Errorf("unknown regime %q", dec.Regime)
 	}
-	switch dec.Strategy {
-	case models.StrategyS0, models.StrategyS1, models.StrategyS2, models.StrategyS3:
-	default:
+	if !models.IsValidStrategyID(dec.Strategy) {
 		return models.RegimeDecision{}, fmt.Errorf("unknown strategy %q", dec.Strategy)
 	}
 	if dec.Conviction < 0 || dec.Conviction > 100 {

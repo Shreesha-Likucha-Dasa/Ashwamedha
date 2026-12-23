@@ -1,174 +1,143 @@
-# KiteEdge — Simple Guide
+# KiteEdge v2 (`Ashwamedha`) — Simple Guide
 
-**KiteEdge** is a safe, self-hosted options trading server + mobile-friendly dashboard that runs on your laptop or an old Android phone. It uses the official **Zerodha Kite CLI**, **Go**, **SQLite**, and optional **Gemini / Claude** AI market checks.
+**KiteEdge v2** is a self-hosted, Dry-Run-by-default options engine + mobile-friendly dashboard that runs on your laptop or an old Android phone (no root, no Termux). Built with **Go (`CGO_ENABLED=0`)**, **pure-Go SQLite (WAL)**, **React 19 + Tailwind v4 PWA**, official **Zerodha Kite CLI**, embedded **Tailscale `tsnet`**, and optional **Gemini / Claude** AI regime checks.
 
-> **New to options or servers?** Every term is explained in plain English below and in [docs/CONCEPTS.md](docs/CONCEPTS.md).
+> **New to options or servers?** Every term is explained in everyday English below and in [docs/CONCEPTS.md](docs/CONCEPTS.md).
 
 ---
 
-## 1. What Is KiteEdge? (30-Second Summary)
+## 1. What Is KiteEdge v2? (30-Second Summary)
 
-Think of KiteEdge as **3 completely separate practice rooms** inside one app:
+Think of KiteEdge as **3 completely isolated practice rooms** inside one app:
 
 ```text
 ┌───────────────────────────┐  ┌───────────────────────────┐  ┌───────────────────────────┐
 │   1. LIVE DRY-RUN ROOM    │  │      2. REPLAY ROOM       │  │   3. STRESS LAB ROOM      │
-│ Real Zerodha spot, VIX &  │  │ Real past 1-min NIFTY &   │  │ Fake extreme shocks       │
-│ 14 real NFO option quotes │  │ VIX candles (date range!) │  │ (Crash / VIX / AI Outage) │
-│ Previews orders (--dry-run│  │ Fast-forward 1x to Max    │  │ Proves Kill Switch fires  │
-│ NO real money ever spent) │  │ Keeps its own P&L         │  │ Keeps its own P&L         │
+│ Real Zerodha quotes +     │  │ Real past 1-min candles   │  │ 5 extreme test shocks     │
+│ 5-level depth (<=1 req/s) │  │ (auto-cached in 55d chunks│  │ Crash / VIX / Chop /      │
+│ Previews orders (--dry-run│  │  Accurate weekly/monthly  │  │ AI 503 / Illiquid Exit    │
+│ NO real money ever spent) │  │  NSE expiry calendar)     │  │ Proves every safety lock  │
 └───────────────────────────┘  └───────────────────────────┘  └───────────────────────────┘
 ```
 
-**Important:** Each room has its **own separate P&L, positions, orders, equity chart, and Kill Switch**. Losses in Replay or Stress **never** show up inside Live Dry-Run.
+**Strict Room Isolation:** P&L, positions, orders, equity curve, AI timeline, event logs, Phoenix cycles, and Kill Switch locks are all stored per room (`mode`). Replay or Stress losses **never** leak into Live Dry-Run.
 
-**Why it is safe by default:**
-- **Zero real money:** Every order calls `kite --json orders place --dry-run` (never `--confirm` unless **two** separate locks are turned on manually).
-- **AI never clicks Buy or Sell:** Gemini/Claude only checks the market backdrop every **20 real minutes** (configurable `5–60m`) and picks a regime label (`S0`–`S3`). If the AI fails, KiteEdge stands aside in `S0` (Cash).
-- **Hard Daily Kill Switch:** If a room's loss hits `-max_daily_loss_inr` (default `-₹5,000`), all open legs in that room close immediately and trading locks until you tick a checkbox to reset it.
-
----
-
-## 2. What Is Real vs Simulated? (Honest Table)
-
-**Supported Underlyings (Indices + Top 24 NIFTY 50 F&O Stocks):** Switch anytime from the dropdown on **Overview** or **Settings** — `NIFTY`, `BANKNIFTY`, plus `RELIANCE`, `HDFCBANK`, `ICICIBANK`, `INFY`, `TCS`, `ITC`, `LT`, `SBIN`, `BHARTIARTL`, `AXISBANK`, `KOTAKBANK`, `HINDUNILVR`, `BAJFINANCE`, `MARUTI`, `SUNPHARMA`, `M&M`, `NTPC`, `TITAN`, `ULTRACEMCO`, `ASIANPAINT`, `HCLTECH`, `WIPRO`, `POWERGRID`, `ONGC`. *(Stock options display a `STOCK F&O • PHYSICAL SETTLEMENT` badge; `NRML` auto-exits at `DTE <= nrml_min_dte_exit` to avoid expiry-day delivery.)*
-
-Every screen shows a live badge so you always know what you are looking at:
-
-| Room / Badge | Prices Used | Orders | AI Brain |
-| :--- | :--- | :--- | :--- |
-| **`REAL KITE OPTIONS`** (`live-dry`) | **Real** Zerodha NIFTY 50, India VIX, expiry, lot size (`65`), and live NFO option Bid/Ask depth | Real Kite CLI `--dry-run` preview (simulated fill at Ask/Bid) | `mock` rules by default (zero cost), or live Gemini/Claude if you add a key |
-| **`LIVE SPOT + MODEL OPT`** (`live-dry` fallback) | **Real** spot & VIX; Black-Scholes estimate if an option quote wasn't returned | Same dry-run preview | Same |
-| **`REAL KITE CANDLES`** (`replay`) | **Real** historical 1-min NIFTY + VIX candles fetched from Kite (cached in `data/candles_cache/`) | Simulated fill at estimated Bid/Ask + slippage | `mock` or `live` |
-| **`SYNTHETIC FALLBACK`** (`replay` offline) | Built-in sample candles (shown clearly with the exact reason Kite couldn't be reached) | Simulated | `mock` or `live` |
-| **`SYNTHETIC SHOCK`** (`stress`) | Built-in test crashes (`flash_crash`, `vix_surge`, `whipsaw_chop`, `ai_outage`) | Simulated | `mock` or `live` |
+**Core Safety Guarantees:**
+- **Dual-Lock Dry-Run:** `--confirm` is NEVER appended unless **both** `--unsafe-live` (startup flag) AND `allow_live: true` (`data/settings.json`) are enabled.
+- **No Phantom Positions:** If `orders place` returns an error, KiteEdge logs `REJECTED` with the exact error and **never** adds a fake open leg.
+- **Zero LLM in Execution Loop:** Gemini/Claude never invoke `kite` write commands. Timeout / HTTP 503 / bad JSON fails closed to `S0` Cash while stop-losses and the Kill Switch keep running.
+- **Margin-Safe Chasing Exits:** Square-offs **always** buy back short legs **before** selling protective long wings, chase via `orders modify` (`±1% → ±3% → ±6% → ±10%`, clamped to `±25%` LTP, `0.05` tick), and raise a loud red **`EXIT PENDING — MANUAL ACTION NEEDED`** banner instead of falsely closing a frozen leg.
+- **Hard Daily MTM Kill Switch:** If daily MTM breaches `-max_daily_loss_inr`, all open legs square off and trading locks until human acknowledgment (with an optional replay-only next-day auto-unlock toggle).
 
 ---
 
-## 3. How Every Control Works (In Plain English)
+## 2. How the 2-Stage NIFTY 50 Scanner Works
 
-### The 4 Strategies (`S0`–`S3`)
-| Strategy | Name | Best Market | What It Does |
-| :--- | :--- | :--- | :--- |
-| **`S0`** | Cash / Stand Aside | Crash, news spike, AI outage | Opens **no** new trades; protects existing stops. |
-| **`S1`** | Hedged Iron Fly | Calm, sideways day | Sells middle (ATM) Call + Put and **buys** outer wings to cap max loss. |
-| **`S2`** | Long Straddle | Sudden breakout / VIX jump | Buys ATM Call + Put. Has a 90-min time-stop and trailing profit lock. |
-| **`S3`** | Directional Spread | Clear uptrend or downtrend | Bull Put (above ORB & VWAP) or Bear Call (below ORB & VWAP) spread with protective wing. |
+Instead of firing 50+ API calls per tick, KiteEdge scans **`NIFTY`, `BANKNIFTY`, and all 50 NIFTY 50 F&O stocks** (52 catalog entries: 2 indices + 50 stocks) in **2 rate-limit-safe calls** on a clean cadence (`scanner_interval_min`, default `5` min in Live Dry-Run / `15` virtual min in Replay):
 
-### `AUTO (AI)` vs `MANUAL`
-- **`AUTO (AI)`:** Every **20 real minutes** in Live Dry (or 20 simulated minutes in Replay; 8 min in Stress), the AI classifies market weather and picks `S0`, `S1`, `S2`, or `S3`. The countdown (`next: 19m 40s`) is shown right on **Overview** and **AI Brain**.
-- **`MANUAL`:** Tap `S0`–`S3` to lock your chosen strategy directly (turns automatic AI timer off).
+1. **Stage 1 (Universe Sweep — 1 batched call):** Fetches spot quotes + `NSE:INDIA VIX` for the whole universe in one `kite --json market quote` call (`<= 450` symbols, `<= 1 req/sec`). Filters out `fno_ban_list` stocks and computes local trend, intraday compression, and `E-N` trading days to expiry.
+2. **Stage 2 (Top-5 Depth & Capital Check — 1 batched call):** Picks the Top 5 underlyings, fetches their ATM CE/PE quotes + full **5-level order-book depth**, runs the **Liquidity Guard** + **Side-Aware Delivery Guard** + **Phoenix Pre-Flight Budgeter**, and scores every `(Underlying, Strategy)` pair `0–100`.
+3. **No Forced Trades:** If nothing clears `min_scanner_score` (default `68/100`), KiteEdge stands aside cleanly in `S0` Cash. If `#1` fails depth/margin or times out on entry (`entry_timeout_sec`, default `20s`), it falls back to `#2`.
+4. **Concurrency Cap:** `max_concurrent_baskets` defaults to **`1`** (`1–3`) so Phoenix recovery reserves are protected.
 
-### `MIS` vs `NRML`
-- **`MIS` (Intraday):** Closes open trades at `15:15 IST` every day.
-- **`NRML` (Positional):** Carries across multiple days (survives restarts and multi-day replays), previews GTT stop triggers, and stops opening / closes existing trades once `DTE <= nrml_min_dte_exit` (default `1` day before expiry).
-- **Important:** Switching `MIS ↔ NRML` affects **new trades only** (open trades keep their original product) and does **not** change AI regime decisions.
+Switch anytime on **Overview** between **`Auto-Scan All 52`** (default — no symbol picker needed) and **`Single Symbol Override`** (dropdown revealed only when override is enabled).
 
-### Funds, Cooldown & Order Safety
-- **Dry-Run Allotted Capital (`margin_capital_inr`):** Default `₹2,00,000` (change anytime in **Settings**). Overview shows **Allotted Capital**, **Margin Used**, **Available Funds**, **Current Equity**, and **Return %**. New entries are blocked if required margin exceeds Available Funds.
-- **Re-entry Cooldown (`reentry_cooldown_min`):** Default `15` min wait after closing a trade before entering another.
-- **Max Entries / Day (`max_entries_per_day`):** Default `2` new strategy trade groups per day (prevents rapid churn).
-- **Max Daily Orders (`max_daily_orders`):** Default `24` entry orders per day. *(Exits are never blocked by this cap, so you may briefly see e.g. `26/24` when final closing legs execute.)*
+**Multi-Symbol Safety Guarantees:**
+- Every open leg is evaluated and marked-to-market using its **own** underlying's snapshot (`IsStock`, `Spot`, `Expiry`, `TradingDTE`, and live batched spot/option quotes) so stock physical delivery cutoffs (`E-4` Long, `E-1` Short) always fire accurately even when the primary feed is on `NIFTY`.
+- Round-0 Phoenix cycles are persisted as `BASE_OPEN` only after entry fills confirm, and multi-leg partial fills immediately roll back filled orphan legs (`PARTIAL_ENTRY_ROLLBACK`) with a `CRITICAL` event.
 
 ---
 
-## 4. Before You Start (Checklist)
+## 3. Strategy Playbook (`P1–P5` Primary, `S0` Safe Harbor, `S1–S3` Legacy)
 
-- [ ] **Zerodha Kite account** (client ID, password, and TOTP app / SMS OTP).
-- [ ] **Gemini or Claude API key** *(optional — free `mock` AI works out of the box).*
-  - Gemini: [Google AI Studio](https://aistudio.google.com/apikey) → **Create API key**.
-  - Claude: [Anthropic Console](https://console.anthropic.com/settings/keys) → **Create Key**.
-- [ ] **Tailscale Auth Key** *(optional — only for remote access away from home Wi-Fi)*: [tailscale.com](https://tailscale.com/) → **Admin Console → Settings → Keys → Generate auth key** (`tskey-auth-...`).
-- [ ] **For Android phone hosting only:** USB data cable + Ubuntu `adb` (`sudo apt install -y adb curl tar jq`) + phone **Developer options → USB debugging ON**.
+The 5 primary strategies are ported directly from [`Shreesha-Likucha-Dasa/trading-strategies`](https://github.com/Shreesha-Likucha-Dasa/trading-strategies):
+
+| ID | Strategy | Entry Window | Stop Loss & Target | Recovery / Exit |
+| :--- | :--- | :--- | :--- | :--- |
+| **`P1`** | **Short: 7-DTE ATM + 40% PT** (`dte7_atm_pt40`) | Stocks `4–7` TD · `NIFTY` `3–6` TD · `BANKNIFTY` `3–7` TD | Per-leg `entry + 0.75×Y` (`Y = min(CE, PE)`). Combined **PT `+40%`** on true basket P&L | Stock shorts exit by `E-1 15:15 IST` |
+| **`P2`** | **Long v3: Phoenix-8** (`long_phoenix_8`) | Non-7-DTE / Day-1 (`> 7` TD on stocks) | Per-leg `entry - 0.50×Y`. **MFE Lock:** `+45%` peak → protects `+2%` floor on full original debit + realized Leg 1 P&L | On loss `>= phoenix_min_trigger_loss_inr` (`₹500`): up to **8R** `OTM+1` short strangle (`±3.0%` 7D trend filter) |
+| **`P3`** | **CE Long: 7-DTE ATM + Phx-4R** (`ce_long_7d_sl40_phx4`) | Stocks `5–7` TD · `NIFTY` `3–6` TD · `BANKNIFTY` `3–7` TD | Single-leg **`40%` SL** | On loss `>= ₹500`: up to **4R** `OTM+1` Short CE |
+| **`P4`** | **CE Short: 7-DTE ATM + Phx-4R** (`ce_short_7d_sl40_phx4`) | Stocks `4–7` TD · `NIFTY` `3–6` TD · `BANKNIFTY` `3–7` TD | Single-leg **`40%` SL** | Exempt from `E-4..E-2` ramp (`E-1 15:15` exit). Up to **4R** `OTM+1` Short CE |
+| **`P5`** | **CFG_120251** (`cfg_120251_dte20_cheap_pt15_d10`) | `DTE-20` (`16–24` TD window) ONLY when `(CE+PE)/Spot` is **`[2.0%, 4.0%]`**, leg vol `>= 20`, not in ban | **35% default catastrophe SL** (`p5_comb_sl_pct`, checked *before* PT; set `0` for no-SL). **PT `+15%`** | Exits at **`10-DTE`**; capped by `max_single_debit_pct` (`20%`) |
+| **`S0`** | **Cash / Stand Aside** | Hazard, AI outage, or score `< min_scanner_score` | Blocks new entries | Keeps existing stops running |
+| **`S1–S3`** | Legacy **Iron Fly / Straddle / Spread** | Collapsible in UI & toggleable in Settings | Persisted `GroupNetCredit` (`S1`/`S3`) & `GroupPeakMTM` (`S2`) | Kept intact for A/B forward comparison |
+
+**What happens on non-7-DTE days?**
+- **`NIFTY`** has weekly **Tuesday** expiries, so `P1`, `P3`, and `P4` can qualify **every week of the month**.
+- **`BANKNIFTY` & all Stocks** have monthly (**last Tuesday of the month**) expiries only. Between `8–28 DTE`, the scanner evaluates **`P2 (Phoenix-8)`**, **`P5 (CFG_120251)`**, and (if enabled) **`S3 (Directional Spread)`**.
 
 ---
 
-## 5. Run on Your Laptop First (1 Command)
+## 4. Physical Delivery, Liquidity Guard & Phoenix Capital Safety
+
+### Side-Aware Physical Delivery Cutoffs (Zerodha NSE Rules)
+- **Indices (`NIFTY`, `BANKNIFTY` — cash-settled):** Honor `index_min_dte_exit` (default `1` DTE).
+- **Stock Longs (`P2`, `P3`, `P5` long legs):** New entries blocked at `<= E-4`; open legs force-closed by **`E-4 15:15 IST`** before staggered delivery margins ramp (`10%` E-4 → `25%` E-3 → `45%` E-2 → `25%` E-1 → `50%` expiry).
+- **Stock Shorts (`P1`, `P4` short legs):** Exempt from the `E-4..E-2` ramp. New entries blocked after **`E-2 14:30 IST`**; open legs force-closed by **`E-1 15:15 IST`**.
+
+### 5-Level Depth & LTP Deviation Guard (Entries)
+Before every new entry order:
+1. Top-of-book Bid-Ask spread `%` must be `<= 1.5%` (indices) or `<= 2.5%` (stocks).
+2. Cumulative depth across levels 1–3 must cover full order quantity.
+3. Full-quantity sweep deviation from LTP must be `<= 2.0%`.
+4. Places a capped `LIMIT` order snapped to NSE's `₹0.05` tick (never `MARKET` on stock options).
+
+### Phoenix Pre-Flight Round Budgeter
+Before Round 1 of `P2`/`P3`/`P4`:
+`RequiredReserve = PeakMargin(R rounds) + Sum(PlannedSL_Loss for rounds 1..R-1) + 15% buffer`
+- Automatically steps down planned rounds (`8R → 6R → 5R → 4R → 3R → 2R` or `4R → 3R → 2R`) and/or lots down to `1` so the cycle fits `AvailableFundsINR` AND stays within **`phoenix_max_cycle_loss_inr`** (default `₹30,000`, separate from intraday `max_daily_loss_inr`).
+- **Never loosens or distorts stop-loss %.** If even `2R / 1 lot` doesn't fit, skips cleanly and logs the exact capital gap. Near-breakeven Round-0 exits below `phoenix_min_trigger_loss_inr` (default `₹500`) close cleanly as `CLOSED_BREAKEVEN` without launching recovery, and recovery respects `reentry_cooldown_min` + `max_concurrent_baskets`. Active cycles persist across restarts in SQLite (`phoenix_cycles`).
+- **Unified Margin & Debit Cap:** Both Scanner and Engine share `risk.EstimateStrategyMargin` (`P1`: `14%` index / `18%` stock; `P4`: `11%` / `14%`) and enforce `max_single_debit_pct` (`20%` of equity/capital) on long debit baskets (`P2`, `P3`, `P5`, `S2`). Local charges reflect Zerodha's post-April 2026 NSE options schedule (`0.15%` rounded sell STT, `0.03553%` exchange txn).
+
+---
+
+## 5. Quick Start — Laptop (1 Command)
 
 ```bash
 ./scripts/run-local.sh
 ```
-
-You will see:
-```text
-========================================================================
-KiteEdge is starting locally (DRY-RUN MODE — zero real orders possible)
-
-  Dashboard URL:   http://127.0.0.1:8080
-  Access PIN:      765328
-  Data Directory:  /path/to/Ashwamedha/data
-  Kite CLI Binary: /path/to/Ashwamedha/bin/kite
-  Initial Mode:    live-dry (AI=mock)
-========================================================================
-```
-
-Open **http://127.0.0.1:8080**, enter your **Access PIN**, and you're in!
+Open **http://127.0.0.1:8080** and enter the printed **Access PIN** *(5 wrong PINs from an IP trigger a 15-minute HTTP `429` lockout).*
 
 ---
 
 ## 6. Deploy to an Old Android Phone (1 Command, No Root / No Termux)
 
-1. Plug the phone into USB, unlock it, tap **Allow** on the USB debugging popup, and confirm:
+1. Connect via USB, enable **USB debugging**, and check:
    ```bash
    adb devices   # must show "<serial>   device"
    ```
-2. Run one deploy command:
+2. Run one command:
    ```bash
    # Home Wi-Fi + USB only:
    ./scripts/deploy-android.sh --local
 
-   # Remote HTTPS from anywhere via private Tailscale (recommended):
+   # Private remote HTTPS anywhere via Tailscale (recommended):
    TS_AUTHKEY=tskey-auth-YOUR-KEY ./scripts/deploy-android.sh --tailscale
 
    # Optional public HTTPS via Tailscale Funnel:
    TS_AUTHKEY=tskey-auth-YOUR-KEY ./scripts/deploy-android.sh --public
    ```
-3. Open the printed URL (Tailscale HTTPS or `http://<phone-ip>:8080`) on your main phone.
-   - **Install as an app (PWA):** Chrome `⋮` → **Add to Home screen** (iPhone Safari: **Share → Add to Home Screen**).
-4. Leave the old phone plugged into a charger. `deploy-android.sh` keeps it awake automatically (disables Doze, Phantom Process Killer, and Wi-Fi sleep) and preserves `/data/local/tmp/kite-edge/data/` on future updates.
-
-Stop anytime:
-```bash
-./scripts/deploy-android.sh --stop
-```
+   *(The Android loopback DNS `CONNECT` proxy automatically lets the static musl `kite` binary reach Zerodha without `/etc/resolv.conf`. Existing `/data/local/tmp/kite-edge/data/` is preserved across upgrades.)*
+3. Stop anytime:
+   ```bash
+   ./scripts/deploy-android.sh --stop
+   ```
 
 ---
 
-## 7. Daily 30-Second Morning Routine
+## 7. Daily Morning Login & Testing After Hours
 
-1. Open your dashboard URL.
-2. Tap the **top-right Kite Session pill** (`Session Expired — Refresh` turns amber every morning around `06:00 IST`).
-3. Enter your Zerodha Client ID → tap **Start Secure Login / Refresh Token** → answer Password / 2FA prompts in **Guided Mode** *(passwords and OTPs are never logged or saved; use **Terminal Fallback (xterm.js)** if prompts ever change).*
-4. Tap **Run Doctor** to confirm Zerodha connectivity.
-5. Badge turns green (**`Connected • AB1234`**). Check the **Overview** room badge says **`LIVE DRY-RUN ROOM`** and **`REAL KITE OPTIONS`**.
-
----
-
-## 8. How to Test After Market Hours (Step-by-Step)
-
-### A. Multi-Day Historical Replay (with Real Past Kite Data!)
-1. Go to **Lab** → **Historical Replay**.
-2. Pick **From Date** (e.g. `2026-12-15`) and **To Date** (e.g. `2026-12-22`).
-3. Choose **AI Mode = `MOCK`**, Speed = **`60x`** or **`Max`**, and click **Launch Replay Session**.
-4. Verify the badge reads **`[KITE_HISTORICAL]`** (real past NIFTY + VIX candles cached locally!).
-5. Switch back to **Overview → Live Dry** anytime — your Live Dry P&L stays completely untouched!
-
-### B. Flash Crash Stress Test (Watch the Kill Switch Fire)
-1. Go to **Lab → Synthetic Stress Scenarios** → tap **Run Flash Crash**.
-2. Watch the loss spike, `[KILL_SWITCH]` fire in the Event Feed, all open legs square off (`0` open), and the red recovery banner lock the **Stress** room only.
-3. Click **Clear Stress** (or tick the checkbox and reset) when done.
-
-### C. Filter or Erase History
-- **Journal & Reports** has a room filter: **`All` / `Live Dry` / `Replay` / `Stress`**.
-- **Overview** has a **Clear `<mode>` data** button for the active room.
-- **Settings** has **Reset All History** (keeps your Kite login and settings safe).
+- **Morning Login:** Zerodha expires tokens daily around `06:00 IST`. KiteEdge flags any `kite_config.json` modified before `06:00 IST` (or any `TokenException`) as expired. Click the top-right **Kite Session** pill → **Guided Mode** (or **Terminal Fallback**) → **Run Doctor**.
+- **After-Hours Lab:**
+  - **Universe Auto-Scan Replay (Default):** Pick a date range with **`Universe Auto-Scan`** (`replay_scope: "universe"`) to step cached/fetched symbols (or the default liquid basket: `NIFTY`, `BANKNIFTY`, `RELIANCE`, `HDFCBANK`, `ICICIBANK`, `INFY`, `TCS`, `SBIN`, `LT`, `BHARTIARTL`) synchronously on one `VirtualClock` — testing cross-stock ranking and automatic `(Stock + Strategy)` selection. Switch to **`Single Symbol`** only when you want to replay one ticker or upload a CSV/JSON file. Loaded symbol source chips show emerald **`REAL`** (`KITE_HISTORICAL`) vs amber **`SYNTH`** (`SYNTHETIC_SAMPLE`).
+  - **5 Stress Scenarios:** `flash_crash`, `vix_surge`, `whipsaw_chop`, `ai_outage`, and **`illiquid_exit`** (widens spreads to 20% & empties depth to verify Chasing Exit + `EXIT_PENDING_MANUAL`).
 
 ---
 
-## 9. Backup, Restore & Moving Phones
+## 8. Backup, Restore & Moving Phones
 
-All state lives in one folder (`data/` on laptop, `/data/local/tmp/kite-edge/data/` on Android).
-- **Dashboard:** **Settings → Export Full Backup (`.tar.gz`)** / **Import Restore**.
+100% of state lives in one folder (`data/` on laptop, `/data/local/tmp/kite-edge/data/` on Android).
+- **Dashboard:** **Settings → Export Full Backup (`.tar.gz`)** / **Import Restore** *(safely stops engine, closes SQLite, removes stale `-wal`/`-shm`, swaps atomically from a staging directory, reopens SQLite, and reloads `settings.json` + `access_pin` live).*
 - **CLI:**
   ```bash
   ./bin/kite-edge export --data-dir ./data --out kite-edge-backup.tar.gz
@@ -177,26 +146,17 @@ All state lives in one folder (`data/` on laptop, `/data/local/tmp/kite-edge/dat
 
 ---
 
-## 10. Troubleshooting
+## 9. Reference (Flags, Env Vars & Key API Routes)
 
-| Problem | Reason | Fix |
-| :--- | :--- | :--- |
-| `adb devices` empty / `unauthorized` | USB debugging off or popup not accepted | Re-plug data cable, unlock screen, toggle USB debugging, tap **Allow**. |
-| Replay says **`SYNTHETIC FALLBACK`** | Kite logged out, weekend/holiday/future date, or network error | Check the exact reason printed right under the chart; refresh Kite Login if expired. |
-| `max daily order count reached` | Too many entries today (or tight cooldown/lots) | Raise `max_daily_orders` / check `reentry_cooldown_min` in **Settings**, or click **Clear `<mode>` data**. |
-| `Blocked ... required margin exceeds available funds` | Not enough allotted Dry-Run capital | Increase **Dry-Run Allotted Capital (₹)** in **Settings** or lower Base Lots. |
-| Red **Kill Switch Tripped** banner | Room hit `-max_daily_loss_inr` | Review trades, then tick the acknowledgment box on **Overview** and tap **Acknowledge & Reset Lock**. |
-| AI error / HTTP 503 | Missing/invalid API key or API down | KiteEdge safely fails closed to `S0` Cash. Check API key in **Settings** or use `mock` mode. |
-| Phone rebooted, URL stopped | Android stops background processes on restart | Plug USB for 10s and re-run `./scripts/deploy-android.sh --tailscale`. Data is preserved. |
+- **Flags:** `--data-dir`, `--local`, `--tailscale`, `--funnel`, `--hostname`, `--kite-bin`, `--mode`, `--ai`, `--replay-date`, `--scenario`, `--set-pin`, `--print-pin`, `--unsafe-live`
+- **Subcommands:** `export`, `import`
+- **Env vars:** `KITE_CONFIG`, `KITEEDGE_PIN`, `KITEEDGE_HOSTNAME`, `KITEEDGE_DATA_DIR`, `KITEEDGE_PORT`, `KITEEDGE_FORCE_PROXY`, `TS_AUTHKEY`, `ANDROID_SERIAL`
+- **Key Endpoints:** `GET /api/healthz`, `POST /api/auth/verify`, `GET /api/state` (includes `universe_sources`), `GET /api/instruments`, `GET /api/scanner`, `POST /api/scanner/run`, `GET /api/phoenix`, `POST /api/underlying`, `GET/PUT /api/settings`, `POST /api/mode` (replay supports `replay_scope: "universe" | "single"` & `symbols`), `POST /api/sim/control`, `POST /api/strategy/control`, `POST /api/kill-switch/trip`, `POST /api/kill-switch/reset`, `GET /api/ai/regimes?mode=`, `POST /api/ai/check`, `POST /api/ai/report`, `GET /api/journal?mode=`, `GET /api/events?mode=&category=&q=`, `POST /api/events/clear`, `DELETE /api/events`, `GET /api/events/export`, `GET /api/kite/status`, `POST /api/kite/doctor`, `POST /api/kite/logout`, `POST /api/kite/reconcile`, `GET /api/kite/login-ws`, `GET /api/ws`, `GET /api/system/export`, `POST /api/system/import`, `POST /api/system/clear`
 
----
-
-## 11. Safety Lock & Reference
-
-Real orders are **impossible** unless **both** gates are enabled manually:
-1. `--unsafe-live` startup flag *(never passed by `run-local.sh` or `deploy-android.sh`)*
-2. `allow_live: true` in `data/settings.json` (or checkbox in **Settings**)
-
-**Binary flags:** `--data-dir`, `--local`, `--tailscale`, `--funnel`, `--hostname`, `--kite-bin`, `--mode`, `--ai`, `--replay-date`, `--scenario`, `--set-pin`, `--print-pin`, `--unsafe-live`.  
-**Subcommands:** `kite-edge export --data-dir <dir> --out <file.tar.gz>`, `kite-edge import --data-dir <dir> --in <file.tar.gz>`.  
-**Env vars:** `KITE_CONFIG`, `KITEEDGE_PIN`, `KITEEDGE_HOSTNAME`, `KITEEDGE_DATA_DIR`, `KITEEDGE_PORT`, `TS_AUTHKEY`, `ANDROID_SERIAL`.
+**Build & Verify:**
+```bash
+cd web && npx tsc --noEmit && npm run build
+go test -race ./internal/...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/kite-edge
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/kite-edge
+```

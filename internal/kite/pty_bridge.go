@@ -79,6 +79,7 @@ func (c *Client) ServeAuthLoginPTY(conn *websocket.Conn, userID string, onComple
 	send(ptyServerMsg{Type: "status", Label: "Started interactive Kite CLI login session."})
 
 	done := make(chan struct{})
+	var promptMu sync.Mutex
 	var lastPrompt string
 	var accBuf strings.Builder
 
@@ -88,25 +89,30 @@ func (c *Client) ServeAuthLoginPTY(conn *websocket.Conn, userID string, onComple
 			n, err := ptmx.Read(buf)
 			if n > 0 {
 				chunk := string(buf[:n])
-				// Send raw stream for expandable xterm.js fallback view.
 				send(ptyServerMsg{Type: "output", Data: chunk})
 
 				clean := ansiRegexp.ReplaceAllString(chunk, "")
+				var sendPrompt *ptyServerMsg
+				promptMu.Lock()
 				accBuf.WriteString(clean)
 				if accBuf.Len() > 1024 {
 					s := accBuf.String()
 					accBuf.Reset()
 					accBuf.WriteString(s[len(s)-512:])
 				}
-
 				if field, label, secret := detectPrompt(accBuf.String()); field != "" && field != lastPrompt {
 					lastPrompt = field
-					send(ptyServerMsg{
+					sendPrompt = &ptyServerMsg{
 						Type:   "prompt",
 						Field:  field,
 						Label:  label,
 						Secret: secret,
-					})
+					}
+				}
+				promptMu.Unlock()
+
+				if sendPrompt != nil {
+					send(*sendPrompt)
 				}
 			}
 			if err != nil {
@@ -119,7 +125,6 @@ func (c *Client) ServeAuthLoginPTY(conn *websocket.Conn, userID string, onComple
 		close(done)
 	}()
 
-	// Monitor WebSocket client replies in background.
 	wsDone := make(chan struct{})
 	go func() {
 		defer close(wsDone)
@@ -143,8 +148,10 @@ func (c *Client) ServeAuthLoginPTY(conn *websocket.Conn, userID string, onComple
 				// Directly write to PTY and drop reference immediately. Never log msg.Value.
 				_, _ = ptmx.Write([]byte(msg.Value + "\r"))
 				msg.Value = ""
+				promptMu.Lock()
 				lastPrompt = ""
 				accBuf.Reset()
+				promptMu.Unlock()
 			}
 		}
 	}()
@@ -160,6 +167,7 @@ func (c *Client) ServeAuthLoginPTY(conn *websocket.Conn, userID string, onComple
 	case err := <-waitErrCh:
 		<-done
 		if err == nil {
+			c.ClearSessionExpired()
 			send(ptyServerMsg{Type: "done", Success: true, Label: "Login successful! Session token saved to kite_config.json."})
 			if onComplete != nil {
 				onComplete()
@@ -171,7 +179,6 @@ func (c *Client) ServeAuthLoginPTY(conn *websocket.Conn, userID string, onComple
 }
 
 func detectPrompt(text string) (field, label string, secret bool) {
-	// Look at the most recent non-empty line fragment.
 	lines := strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n")
 	tail := ""
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -182,6 +189,18 @@ func detectPrompt(text string) (field, label string, secret bool) {
 		}
 	}
 	lower := strings.ToLower(tail)
+	// Never mistake authentication errors or status lines for interactive input prompts.
+	for _, reject := range []string{
+		"invalid ", "incorrect ", "error:", "failed", "wrong ", "expired",
+		"denied", "unable to", "not found", "timeout", "dns error", "connection refused",
+	} {
+		if strings.Contains(lower, reject) {
+			return "", "", false
+		}
+	}
+	if !strings.Contains(tail, ":") && !strings.Contains(tail, "?") && !strings.HasSuffix(tail, ">") {
+		return "", "", false
+	}
 	switch {
 	case strings.Contains(lower, "user id") || strings.Contains(lower, "user_id") || strings.Contains(lower, "client id"):
 		return "user_id", tail, false

@@ -1,13 +1,14 @@
 export type ExecutionMode = 'live-dry' | 'replay' | 'stress';
 export type AIMode = 'live' | 'mock';
 export type ProductType = 'MIS' | 'NRML';
-export type StrategyID = 'S0' | 'S1' | 'S2' | 'S3';
+export type StrategyID = 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'S0' | 'S1' | 'S2' | 'S3';
 export type SelectionMode = 'AUTO' | 'MANUAL';
 export type RegimeLabel = 'RANGE_BOUND' | 'VOLATILITY_EXPANSION' | 'TRENDING' | 'NO_TRADE_HAZARD';
-export type StressScenario = 'flash_crash' | 'vix_surge' | 'whipsaw_chop' | 'ai_outage';
+export type StressScenario = 'flash_crash' | 'vix_surge' | 'whipsaw_chop' | 'ai_outage' | 'illiquid_exit';
 
 export interface RegimeDecision {
   id: string;
+  mode?: ExecutionMode;
   timestamp: string;
   provider: string;
   model: string;
@@ -38,8 +39,10 @@ export interface MarketSnapshot {
   vix: number;
   vix_open: number;
   atr15: number;
+  trend_7d_pct?: number;
   expiry: string;
   dte: number;
+  trading_dte?: number;
   lot_size: number;
   strike_step?: number;
   is_stock?: boolean;
@@ -50,6 +53,51 @@ export interface MarketSnapshot {
   data_quality?: string;
   data_note?: string;
   simulate_ai_outage?: boolean;
+  illiquid_exit?: boolean;
+}
+
+export interface ScannerCandidate {
+  underlying: string;
+  category: 'INDEX' | 'STOCK';
+  strategy: StrategyID;
+  score: number;
+  spot: number;
+  expiry: string;
+  dte: number;
+  trading_dte: number;
+  e_day_label: string;
+  delivery_status: string;
+  spread_pct: number;
+  ltp_dev_pct: number;
+  cost_pct?: number;
+  required_margin_inr: number;
+  phoenix_rounds_planned?: number;
+  eligible: boolean;
+  reason: string;
+  rank: number;
+  trend_align_pct?: number;
+  compression_ratio?: number;
+}
+
+export interface PhoenixCycle {
+  cycle_id: string;
+  mode: ExecutionMode;
+  strategy: StrategyID;
+  underlying: string;
+  option_type: string;
+  status: string;
+  round_current: number;
+  round_max_planned: number;
+  round_max_original: number;
+  base_lots: number;
+  base_group_id: string;
+  last_expiry: string;
+  cumulative_loss: number;
+  budgeted_max_loss: number;
+  reserved_margin_inr: number;
+  next_round_after?: string;
+  updated_at: string;
+  created_at: string;
 }
 
 export interface PositionLeg {
@@ -58,6 +106,7 @@ export interface PositionLeg {
   strategy: StrategyID;
   mode: ExecutionMode;
   product: ProductType;
+  underlying?: string;
   exchange: string;
   tradingsymbol: string;
   strike: number;
@@ -73,8 +122,16 @@ export interface PositionLeg {
   gtt_trigger_price: number;
   charges_paid: number;
   unrealized_pnl: number;
+  group_net_credit?: number;
+  group_peak_mtm?: number;
+  mfe_activated?: boolean;
+  cycle_id?: string;
+  phoenix_round?: number;
+  exit_attempts?: number;
+  exit_order_id?: string;
   opened_at: string;
   status: string;
+  exit_reason?: string;
   dry_run: boolean;
   gtt_preview?: string;
 }
@@ -82,6 +139,7 @@ export interface PositionLeg {
 export interface OrderRecord {
   id: string;
   tag: string;
+  kite_order_id?: string;
   timestamp: string;
   mode: ExecutionMode;
   strategy: StrategyID;
@@ -93,6 +151,8 @@ export interface OrderRecord {
   product: ProductType;
   quantity: number;
   lots: number;
+  filled_qty?: number;
+  modify_count?: number;
   requested_price: number;
   fill_price: number;
   charges: number;
@@ -139,6 +199,7 @@ export interface EquityPoint {
 
 export interface EngineEvent {
   id: number;
+  mode?: ExecutionMode;
   timestamp: string;
   level: string;
   category: string;
@@ -213,10 +274,35 @@ export interface Settings {
   selection_mode: SelectionMode;
   manual_strategy: StrategyID;
   underlying: string;
+  scanner_enabled: boolean;
+  scanner_interval_min: number;
+  enabled_strategies: Record<string, boolean>;
+  max_concurrent_baskets: number;
+  min_scanner_score: number;
+  max_spread_pct_index: number;
+  max_spread_pct_stock: number;
+  max_cheap_spread_pts: number;
+  min_option_ltp: number;
+  max_ltp_dev_pct: number;
+  entry_timeout_sec: number;
+  live_poll_interval_sec: number;
+  use_market_order_liquid_exit: boolean;
+  index_min_dte_exit: number;
+  stock_long_exit_e_day: number;
+  stock_short_exit_e_day: number;
+  phoenix_min_rounds: number;
+  phoenix_min_trigger_loss_inr: number;
+  phoenix_max_cycle_loss_inr: number;
+  p5_cost_pct_min: number;
+  p5_cost_pct_max: number;
+  p5_comb_sl_pct: number;
+  p5_min_leg_volume: number;
+  max_single_debit_pct: number;
   lot_size: number;
   base_lots: number;
   max_lots: number;
   max_daily_loss_inr: number;
+  nrml_max_daily_loss_inr: number;
   max_daily_orders: number;
   slippage_pts: number;
   expiry_mode: 'auto_roll' | 'nearest' | 'next';
@@ -231,6 +317,7 @@ export interface Settings {
   s3_short_offset_steps: number;
   s3_hedge_offset_steps: number;
   nrml_min_dte_exit: number;
+  entry_start_hhmm: string;
   intraday_exit_hhmm: string;
   ai_scan_interval_min: number;
   ai_provider: 'gemini' | 'claude';
@@ -262,6 +349,13 @@ export interface DashboardState {
   selection_mode: SelectionMode;
   manual_strategy: StrategyID;
   active_strategy: StrategyID;
+  scanner_enabled: boolean;
+  scanner_candidates: ScannerCandidate[];
+  active_phoenix?: PhoenixCycle;
+  phoenix_cycles: PhoenixCycle[];
+  exit_pending_manual_count: number;
+  session_expired_alert?: string;
+  universe_sources?: Record<string, string>;
   product: ProductType;
   expiry_mode: 'auto_roll' | 'nearest' | 'next';
   mtm: number;

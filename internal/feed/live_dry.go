@@ -6,37 +6,46 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"kite-edge/internal/clock"
 	"kite-edge/internal/instruments"
 	"kite-edge/internal/kite"
 	"kite-edge/internal/models"
+	"kite-edge/internal/risk"
 )
 
-// LiveDryFeed fetches real NSE spot quotes (index OR NIFTY 50 stock) AND real NFO option quotes
-// (bid/ask/ltp/oi/lot_size/expiry) via `kite --json market search` + `kite --json market quote`.
+// LiveDryFeed fetches real NSE spot quotes, VIX, and real NFO option quotes + 5-level depth
+// in batched MarketQuote calls (<= 450 symbols, strictly <= 1 req/sec).
+// Uses the shared daily NFO instrument master cache, bootstraps ORB/VWAP/Trend7DPct once per day,
+// and tracks quotes for ALL open multi-symbol legs.
 type LiveDryFeed struct {
-	clk         clock.Clock
-	kiteClient  *kite.Client
-	underlying  string
-	info        models.InstrumentInfo
-	lotSize     int
-	spreadPts   float64
-	spotOpen    float64
-	spotHigh    float64
-	spotLow     float64
-	prevClose   float64
-	vixOpen     float64
-	vwapSum     float64
-	vwapCount   int
-	orbHigh     float64
-	orbLow      float64
-	stepIdx     int
-	sessionDate string
-	trackSyms   func() []string
-
-	// Cached live NFO contract lookup for current ATM + expiry mode.
+	clk              clock.Clock
+	kiteClient       *kite.Client
+	underlying       string
+	info             models.InstrumentInfo
+	lotSize          int
+	spreadPts        float64
+	spotOpen         float64
+	spotHigh         float64
+	spotLow          float64
+	prevClose        float64
+	vixOpen          float64
+	vwapPVSum        float64
+	vwapVolSum       float64
+	vwapPriceSum     float64
+	vwapCount        int
+	prevCumVolume    int64
+	orbHigh          float64
+	orbLow           float64
+	orbBootstrapped  bool
+	trend7DBootDate  string
+	trend7DPct       float64
+	stepIdx          int
+	sessionDate      string
+	trackSyms        func() []string
+	getExpiryPrefs   func() (string, models.ProductType, int)
 	cachedATM        int
 	cachedExpiry     string
 	cachedExpiryMode string
@@ -44,8 +53,10 @@ type LiveDryFeed struct {
 	cachedLot        int
 	cachedStep       int
 	cachedSyms       []kite.InstrumentMatch
-	lastLookupAt     time.Time
-	getExpiryPrefs   func() (string, models.ProductType, int)
+
+	quotesMu        sync.RWMutex
+	lastSpotQuotes  map[string]models.Quote
+	lastOptQuotes   map[string]models.OptionQuote
 }
 
 func NewLiveDryFeed(clk clock.Clock, kc *kite.Client, underlying string, lotSize int, spreadPts float64, trackSyms func() []string, getExpiryPrefs func() (string, models.ProductType, int)) *LiveDryFeed {
@@ -72,32 +83,119 @@ func (f *LiveDryFeed) Name() string               { return "Live Dry-Run (Kite C
 func (f *LiveDryFeed) Mode() models.ExecutionMode { return models.ModeLiveDry }
 func (f *LiveDryFeed) Reset() {
 	f.spotOpen, f.spotHigh, f.spotLow, f.prevClose = 0, 0, 0, 0
-	f.vwapSum, f.vwapCount = 0, 0
+	f.vwapPVSum, f.vwapVolSum, f.vwapPriceSum, f.vwapCount = 0, 0, 0, 0
+	f.prevCumVolume = 0
 	f.orbHigh, f.orbLow = 0, 0
+	f.orbBootstrapped = false
+	f.trend7DBootDate = ""
+	f.trend7DPct = 0
 	f.stepIdx = 0
 	f.sessionDate = ""
 	f.cachedATM = 0
 	f.cachedExpiry = ""
 	f.cachedStep = 0
 	f.cachedSyms = nil
+	f.quotesMu.Lock()
+	f.lastSpotQuotes = nil
+	f.lastOptQuotes = nil
+	f.quotesMu.Unlock()
+}
+
+// SpotQuoteFor returns the most recent live NSE spot quote captured inside the batched feed poll.
+func (f *LiveDryFeed) SpotQuoteFor(underlying string) (models.Quote, bool) {
+	info := instruments.Lookup(underlying)
+	f.quotesMu.RLock()
+	defer f.quotesMu.RUnlock()
+	if f.lastSpotQuotes == nil {
+		return models.Quote{}, false
+	}
+	q, ok := f.lastSpotQuotes[info.SpotInstrument]
+	return q, ok
+}
+
+// OptionQuoteFor returns the most recent live NFO option quote captured inside the batched feed poll.
+func (f *LiveDryFeed) OptionQuoteFor(tradingsymbol string) (models.OptionQuote, bool) {
+	f.quotesMu.RLock()
+	defer f.quotesMu.RUnlock()
+	if f.lastOptQuotes == nil {
+		return models.OptionQuote{}, false
+	}
+	q, ok := f.lastOptQuotes[tradingsymbol]
+	return q, ok
+}
+
+// UpdateVWAP accumulates true volume-weighted VWAP using cumulative volume deltas.
+// Exported for direct unit testing.
+func (f *LiveDryFeed) UpdateVWAP(spot float64, cumVolume int64) float64 {
+	if cumVolume > 0 {
+		if f.prevCumVolume > 0 && cumVolume >= f.prevCumVolume {
+			deltaVol := cumVolume - f.prevCumVolume
+			if deltaVol > 0 {
+				f.vwapPVSum += spot * float64(deltaVol)
+				f.vwapVolSum += float64(deltaVol)
+			}
+		} else if f.prevCumVolume == 0 && f.vwapVolSum == 0 {
+			// Seed initial tick with current snapshot price if no intraday history bootstrap exists yet.
+			f.vwapPriceSum += spot
+			f.vwapCount++
+		}
+		f.prevCumVolume = cumVolume
+	} else {
+		f.vwapPriceSum += spot
+		f.vwapCount++
+	}
+	if f.vwapVolSum > 0 {
+		return f.vwapPVSum / f.vwapVolSum
+	}
+	if f.vwapCount > 0 {
+		return f.vwapPriceSum / float64(f.vwapCount)
+	}
+	return spot
 }
 
 func (f *LiveDryFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, error) {
+	now := f.clk.Now()
+	today := clock.TradingDateIST(now)
 	spotSym := f.info.SpotInstrument
-	baseQuotes, err := f.kiteClient.MarketQuote(ctx, spotSym, "NSE:INDIA VIX")
+
+	expiryMode, product, minDTE := f.getExpiryPrefs()
+	effectiveKey := fmt.Sprintf("%s:%s:%d", expiryMode, product, minDTE)
+
+	batchSyms := make([]string, 0, 40)
+	seen := make(map[string]bool)
+	addSym := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		batchSyms = append(batchSyms, s)
+	}
+	addSym(spotSym)
+	addSym("NSE:INDIA VIX")
+	for _, m := range f.cachedSyms {
+		addSym("NFO:" + m.Tradingsymbol)
+	}
+	if f.trackSyms != nil {
+		for _, s := range f.trackSyms() {
+			if !strings.Contains(s, ":") {
+				s = "NFO:" + s
+			}
+			addSym(s)
+		}
+	}
+
+	allQuotes, err := f.kiteClient.MarketQuoteBatched(ctx, batchSyms...)
 	if err != nil {
 		return nil, true, fmt.Errorf("live quote fetch failed (%s): %w", spotSym, err)
 	}
-	spotQ, ok := baseQuotes[spotSym]
+	spotQ, ok := allQuotes[spotSym]
 	if !ok || spotQ.LTP <= 0 {
 		return nil, true, fmt.Errorf("no quote returned for %s", spotSym)
 	}
 
-	now := f.clk.Now()
-	today := clock.TradingDateIST(now)
 	spot := spotQ.LTP
 	vix := 14.0
-	if vq, ok := baseQuotes["NSE:INDIA VIX"]; ok && vq.LTP > 0 {
+	if vq, ok := allQuotes["NSE:INDIA VIX"]; ok && vq.LTP > 0 {
 		vix = vq.LTP
 	}
 
@@ -117,39 +215,48 @@ func (f *LiveDryFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, e
 			f.spotLow = spot
 		}
 		f.vixOpen = vix
-		f.vwapSum, f.vwapCount = 0, 0
+		f.vwapPVSum, f.vwapVolSum, f.vwapPriceSum, f.vwapCount = 0, 0, 0, 0
+		f.prevCumVolume = 0
 		buf := math.Max(1.0, spot*0.002)
 		f.orbHigh = math.Max(spot+buf, f.spotOpen+buf)
 		f.orbLow = math.Min(spot-buf, f.spotOpen-buf)
+		f.orbBootstrapped = false
 		f.cachedATM = 0
 		f.cachedSyms = nil
 	}
 
+	mins := clock.MinutesOfDayIST(now)
+	if !f.orbBootstrapped && mins > 9*60+15 && f.info.InstrumentToken != "" && f.kiteClient.BinaryExists() {
+		f.bootstrapORBAndVWAP(ctx, today, spot)
+		f.orbBootstrapped = true
+	}
+	if f.trend7DBootDate != today && f.info.InstrumentToken != "" && f.kiteClient.BinaryExists() {
+		f.bootstrapTrend7D(ctx, now, today, spot)
+		f.trend7DBootDate = today
+	}
+
 	f.spotHigh = math.Max(f.spotHigh, spot)
 	f.spotLow = math.Min(f.spotLow, spot)
-	f.vwapSum += spot
-	f.vwapCount++
-	vwap := f.vwapSum / float64(f.vwapCount)
+	vwap := f.UpdateVWAP(spot, spotQ.Volume)
 
-	mins := clock.MinutesOfDayIST(now)
 	if mins >= 9*60+15 && mins <= 9*60+30 {
 		f.orbHigh = math.Max(f.orbHigh, spot)
 		f.orbLow = math.Min(f.orbLow, spot)
 	}
-
-	expiryMode, product, minDTE := f.getExpiryPrefs()
-	effectiveKey := fmt.Sprintf("%s:%s:%d", expiryMode, product, minDTE)
 
 	strikeStep := f.info.DefaultStrikeStep
 	if f.cachedStep > 0 {
 		strikeStep = f.cachedStep
 	}
 	atm := RoundStrikeForStep(spot, strikeStep)
-	expiry, dte := NextExpiryForMode(now, expiryMode, product, minDTE)
+	expiry, dte := NextExpiryForUnderlying(now, f.underlying, expiryMode, product, minDTE)
 	lotSize := f.lotSize
 
-	if f.cachedATM != atm || f.cachedExpiryMode != effectiveKey || len(f.cachedSyms) == 0 || now.Sub(f.lastLookupAt) > 30*time.Minute {
-		f.refreshOptionContracts(ctx, spot, today, now, expiryMode, product, minDTE, effectiveKey)
+	needNewQuotes := false
+	if f.cachedATM != atm || f.cachedExpiryMode != effectiveKey || len(f.cachedSyms) == 0 {
+		if f.selectFromMasterCache(ctx, spot, today, now, expiryMode, product, minDTE, effectiveKey) {
+			needNewQuotes = true
+		}
 	}
 	if f.cachedExpiry != "" {
 		expiry = f.cachedExpiry
@@ -162,72 +269,77 @@ func (f *LiveDryFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, e
 		strikeStep = f.cachedStep
 	}
 
-	nfoFetch := make([]string, 0, len(f.cachedSyms)+6)
-	seen := make(map[string]bool)
-	for _, m := range f.cachedSyms {
-		full := "NFO:" + m.Tradingsymbol
-		if !seen[full] {
-			seen[full] = true
-			nfoFetch = append(nfoFetch, full)
-		}
-	}
-	if f.trackSyms != nil {
-		for _, s := range f.trackSyms() {
-			if !strings.Contains(s, ":") {
-				s = "NFO:" + s
+	if needNewQuotes && len(f.cachedSyms) > 0 {
+		missing := make([]string, 0, len(f.cachedSyms))
+		for _, m := range f.cachedSyms {
+			full := "NFO:" + m.Tradingsymbol
+			if _, ok := allQuotes[full]; !ok {
+				missing = append(missing, full)
 			}
-			if !seen[s] {
-				seen[s] = true
-				nfoFetch = append(nfoFetch, s)
+		}
+		if len(missing) > 0 {
+			if extra, qerr := f.kiteClient.MarketQuoteBatched(ctx, missing...); qerr == nil {
+				for k, v := range extra {
+					allQuotes[k] = v
+				}
 			}
 		}
 	}
 
 	chain := BuildOptionChain(now, f.underlying, spot, vix, expiry, dte, f.spreadPts)
 
-	// Overlay REAL live NFO option quotes directly from Zerodha Kite CLI.
 	liveOptCount := 0
-	if len(nfoFetch) > 0 {
-		if optQuotes, err := f.kiteClient.MarketQuote(ctx, nfoFetch...); err == nil {
-			metaBySym := make(map[string]kite.InstrumentMatch, len(f.cachedSyms))
-			for _, m := range f.cachedSyms {
-				metaBySym[m.Tradingsymbol] = m
-			}
-			for fullSym, q := range optQuotes {
-				if !strings.HasPrefix(fullSym, "NFO:") || q.LTP <= 0 {
-					continue
-				}
-				tsym := strings.TrimPrefix(fullSym, "NFO:")
-				existing := chain[tsym]
-				if meta, ok := metaBySym[tsym]; ok {
-					existing.Strike = int(math.Round(meta.Strike))
-					existing.OptionType = meta.InstrumentType
-					existing.Expiry = meta.Expiry
-					existing.DTE = computeDTE(now, meta.Expiry)
-				} else {
-					existing.Expiry = expiry
-					existing.DTE = dte
-				}
-				existing.Tradingsymbol = tsym
-				existing.Exchange = "NFO"
-				existing.LTP = q.LTP
-				existing.Bid = q.Bid
-				existing.Ask = q.Ask
-				existing.OI = q.OI
-				chain[tsym] = existing
-				liveOptCount++
-			}
-		}
+	metaBySym := make(map[string]kite.InstrumentMatch, len(f.cachedSyms))
+	for _, m := range f.cachedSyms {
+		metaBySym[m.Tradingsymbol] = m
 	}
+	latestSpots := make(map[string]models.Quote)
+	latestOpts := make(map[string]models.OptionQuote)
+	for fullSym, q := range allQuotes {
+		if strings.HasPrefix(fullSym, "NSE:") && q.LTP > 0 {
+			latestSpots[fullSym] = q
+			continue
+		}
+		if !strings.HasPrefix(fullSym, "NFO:") || q.LTP <= 0 {
+			continue
+		}
+		tsym := strings.TrimPrefix(fullSym, "NFO:")
+		existing := chain[tsym]
+		if meta, ok := metaBySym[tsym]; ok {
+			existing.Strike = int(math.Round(meta.Strike))
+			existing.OptionType = meta.InstrumentType
+			existing.Expiry = meta.Expiry
+			existing.DTE = computeDTE(now, meta.Expiry)
+		} else if existing.Expiry == "" {
+			existing.Expiry = expiry
+			existing.DTE = dte
+		}
+		existing.Tradingsymbol = tsym
+		existing.Exchange = "NFO"
+		existing.LTP = q.LTP
+		existing.Bid = q.Bid
+		existing.Ask = q.Ask
+		existing.OI = q.OI
+		existing.Volume = q.Volume
+		existing.BuyDepth = q.BuyDepth
+		existing.SellDepth = q.SellDepth
+		chain[tsym] = existing
+		latestOpts[tsym] = existing
+		liveOptCount++
+	}
+	f.quotesMu.Lock()
+	f.lastSpotQuotes = latestSpots
+	f.lastOptQuotes = latestOpts
+	f.quotesMu.Unlock()
 
 	quality := "LIVE_SPOT_MODEL"
 	note := fmt.Sprintf("%s spot (%.2f) & VIX (%.2f) are LIVE from Zerodha; option premiums are Black-Scholes estimated.", f.underlying, spot, vix)
 	if liveOptCount >= 4 {
 		quality = "LIVE_KITE_OPTIONS"
-		note = fmt.Sprintf("LIVE Zerodha %s spot, VIX, and %d real NFO option Bid/Ask quotes (expiry %s, lot %d, step %d).", f.underlying, liveOptCount, expiry, lotSize, strikeStep)
+		note = fmt.Sprintf("LIVE Zerodha %s spot, VIX, and %d real NFO option Bid/Ask + 5-level depth quotes (expiry %s, lot %d, step %d).", f.underlying, liveOptCount, expiry, lotSize, strikeStep)
 	}
 	if f.info.Category == "STOCK" {
-		note += " Note: Stock F&O contracts are physically settled at expiry."
+		note += " Physical settlement: Long E-4, Short E-1."
 	}
 
 	f.stepIdx++
@@ -245,8 +357,10 @@ func (f *LiveDryFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, e
 		VIX:          round2(vix),
 		VIXOpen:      round2(f.vixOpen),
 		ATR15:        round2(math.Max(spot*0.001, (f.spotHigh-f.spotLow)*0.22)),
+		Trend7DPct:   round2(f.trend7DPct),
 		Expiry:       expiry,
 		DTE:          dte,
+		TradingDTE:   risk.TradingDaysToExpiry(now, expiry),
 		LotSize:      lotSize,
 		StrikeStep:   strikeStep,
 		IsStock:      f.info.Category == "STOCK",
@@ -260,19 +374,98 @@ func (f *LiveDryFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, e
 	}, true, nil
 }
 
-func (f *LiveDryFeed) refreshOptionContracts(ctx context.Context, spot float64, today string, now time.Time, expiryMode string, product models.ProductType, minDTE int, effectiveKey string) {
-	u := f.info.Symbol
-	// Fetch option chain entries for this index/stock directly from Kite's instrument master.
-	allMatches, err := f.kiteClient.SearchInstruments(ctx, u, "NFO", 0)
-	if err != nil || len(allMatches) == 0 {
+func (f *LiveDryFeed) bootstrapORBAndVWAP(ctx context.Context, today string, fallbackSpot float64) {
+	bars, err := f.kiteClient.HistoricalCandles(ctx, f.info.InstrumentToken, "minute", today+" 09:15:00", today+" 15:30:00")
+	if err != nil || len(bars) == 0 {
 		return
+	}
+	orbHigh := 0.0
+	orbLow := math.MaxFloat64
+	pvSum := 0.0
+	volSum := 0.0
+	pSum := 0.0
+	for i, b := range bars {
+		m := clock.MinutesOfDayIST(b.Timestamp)
+		if m >= 9*60+15 && m <= 9*60+30 {
+			if b.High > orbHigh {
+				orbHigh = b.High
+			}
+			if b.Low > 0 && b.Low < orbLow {
+				orbLow = b.Low
+			}
+		}
+		typ := (b.High + b.Low + b.Close) / 3.0
+		if b.Volume > 0 {
+			pvSum += typ * float64(b.Volume)
+			volSum += float64(b.Volume)
+		}
+		pSum += typ
+		if i == 0 && b.Open > 0 {
+			f.spotOpen = b.Open
+		}
+		if b.High > f.spotHigh {
+			f.spotHigh = b.High
+		}
+		if b.Low > 0 && (f.spotLow == 0 || b.Low < f.spotLow) {
+			f.spotLow = b.Low
+		}
+	}
+	if orbHigh > 0 && orbLow < math.MaxFloat64 {
+		f.orbHigh = orbHigh
+		f.orbLow = orbLow
+	} else if fallbackSpot > 0 {
+		f.orbHigh = fallbackSpot * 1.002
+		f.orbLow = fallbackSpot * 0.998
+	}
+	if volSum > 0 {
+		f.vwapPVSum = pvSum
+		f.vwapVolSum = volSum
+	} else if len(bars) > 0 {
+		f.vwapPriceSum = pSum
+		f.vwapCount = len(bars)
+	}
+}
+
+// bootstrapTrend7D fetches the last 10 calendar days of daily candles once per trading day
+// so P2's ±3.0% 7-day trend filter works in live-dry identically to replay.
+func (f *LiveDryFeed) bootstrapTrend7D(ctx context.Context, now time.Time, today string, spot float64) {
+	fromDay := now.In(clock.IST).AddDate(0, 0, -14).Format("2006-01-02")
+	bars, err := f.kiteClient.HistoricalCandles(ctx, f.info.InstrumentToken, "day", fromDay+" 09:15:00", today+" 15:30:00")
+	if err != nil || len(bars) == 0 {
+		return
+	}
+	// Exclude today's partial candle if present so we compare against prior daily close.
+	prior := make([]models.Candle, 0, len(bars))
+	for _, b := range bars {
+		if clock.TradingDateIST(b.Timestamp) < today && b.Close > 0 {
+			prior = append(prior, b)
+		}
+	}
+	if len(prior) == 0 {
+		return
+	}
+	idx := 0
+	if len(prior) > 7 {
+		idx = len(prior) - 7
+	}
+	ref := prior[idx].Close
+	if ref > 0 {
+		f.trend7DPct = round2((spot - ref) / ref * 100.0)
+	}
+}
+
+func (f *LiveDryFeed) selectFromMasterCache(ctx context.Context, spot float64, today string, now time.Time, expiryMode string, product models.ProductType, minDTE int, effectiveKey string) bool {
+	u := f.info.Symbol
+	allMatches := f.kiteClient.GetNFOInstrumentsForDay(ctx, today, u)
+	if len(allMatches) == 0 {
+		return false
 	}
 
 	expiries := make([]string, 0)
 	expSeen := map[string]bool{}
 	lotSize := 0
 	for _, m := range allMatches {
-		if m.Name != u || (m.InstrumentType != "CE" && m.InstrumentType != "PE") {
+		if strings.ToUpper(m.Name) != u || (m.InstrumentType != "CE" && m.InstrumentType != "PE") {
 			continue
 		}
 		if m.Expiry < today {
@@ -287,7 +480,7 @@ func (f *LiveDryFeed) refreshOptionContracts(ctx context.Context, spot float64, 
 		}
 	}
 	if len(expiries) == 0 {
-		return
+		return false
 	}
 	sort.Strings(expiries)
 	selectedExp := expiries[0]
@@ -302,9 +495,7 @@ func (f *LiveDryFeed) refreshOptionContracts(ctx context.Context, spot float64, 
 			}
 		}
 	}
-	nearestExp := selectedExp
 
-	// Collect all unique integer strikes for nearest expiry and pick the 11 closest around spot (±5).
 	type strikePair struct {
 		strike int
 		ce     *kite.InstrumentMatch
@@ -313,7 +504,7 @@ func (f *LiveDryFeed) refreshOptionContracts(ctx context.Context, spot float64, 
 	byStrike := map[int]*strikePair{}
 	for i := range allMatches {
 		m := allMatches[i]
-		if m.Name != u || m.Expiry != nearestExp || (m.InstrumentType != "CE" && m.InstrumentType != "PE") {
+		if strings.ToUpper(m.Name) != u || m.Expiry != selectedExp || (m.InstrumentType != "CE" && m.InstrumentType != "PE") {
 			continue
 		}
 		st := int(math.Round(m.Strike))
@@ -339,10 +530,9 @@ func (f *LiveDryFeed) refreshOptionContracts(ctx context.Context, spot float64, 
 	}
 	sort.Ints(strikes)
 	if len(strikes) == 0 {
-		return
+		return false
 	}
 
-	// Find index closest to spot.
 	bestIdx := 0
 	bestDist := math.MaxFloat64
 	for i, st := range strikes {
@@ -370,14 +560,15 @@ func (f *LiveDryFeed) refreshOptionContracts(ctx context.Context, spot float64, 
 
 	if len(collected) > 0 {
 		f.cachedATM = strikes[bestIdx]
-		f.cachedExpiry = nearestExp
+		f.cachedExpiry = selectedExp
 		f.cachedExpiryMode = effectiveKey
-		f.cachedDTE = computeDTE(now, nearestExp)
+		f.cachedDTE = computeDTE(now, selectedExp)
 		f.cachedLot = lotSize
 		f.cachedStep = inferredStep
 		f.cachedSyms = collected
-		f.lastLookupAt = now
+		return true
 	}
+	return false
 }
 
 func computeDTE(now time.Time, expiry string) int {

@@ -26,7 +26,7 @@ Usage: ./scripts/run-local.sh [options]
 Options:
   --mode <mode>          live-dry (default), replay, or stress
   --ai <ai-mode>         mock (default, zero-cost) or live (uses Gemini/Claude API key)
-  --scenario <name>      flash_crash, vix_surge, whipsaw_chop, or ai_outage (for --mode stress)
+  --scenario <name>      flash_crash, vix_surge, whipsaw_chop, ai_outage, or illiquid_exit (for --mode stress)
   --replay-date <date>   YYYY-MM-DD session date for --mode replay (default: 2026-12-22)
   --port <port>          Local HTTP port (default: 8080)
   --data-dir <path>      Self-contained data directory (default: ./data)

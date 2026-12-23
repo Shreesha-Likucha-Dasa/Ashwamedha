@@ -209,3 +209,81 @@ func (e *Engine) loadHistoricalRange(ctx context.Context, underlying, fromDate, 
 	note := fmt.Sprintf("SYNTHETIC FALLBACK (%s, not real Kite prices): %s.", info.Symbol, fetchErr)
 	return sample, "SYNTHETIC_SAMPLE", note
 }
+
+// discoverCachedSymbols returns every known catalog symbol that has a superset cache file covering [fromDate, toDate].
+func discoverCachedSymbols(cacheDir, fromDate, toDate string) []string {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		parts := strings.Split(strings.TrimSuffix(ent.Name(), ".json"), "_")
+		if len(parts) != 3 {
+			continue
+		}
+		sym, cFrom, cTo := strings.ToUpper(parts[0]), parts[1], parts[2]
+		if cFrom <= fromDate && cTo >= toDate && !seen[sym] {
+			seen[sym] = true
+			out = append(out, sym)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// loadUniverseHistorical loads candles for universe replay:
+//   - Discovers cached symbols covering [fromDate, toDate] + DefaultUniverseReplayBasket (or explicit requested symbols).
+//   - Reuses local cache (0 API calls) or fetches missing symbols in paced 55-day chunks when logged into Kite.
+//   - Falls back deterministically per symbol to BuildSampleRangeCandlesForSymbol if offline.
+func (e *Engine) loadUniverseHistorical(ctx context.Context, requested []string, fromDate, toDate string) []feed.UniverseSymbolSeries {
+	symSet := make(map[string]bool)
+	order := make([]string, 0, len(feed.DefaultUniverseReplayBasket))
+	add := func(raw string) {
+		info := instruments.Lookup(raw)
+		if info.Symbol != "" && !symSet[info.Symbol] {
+			symSet[info.Symbol] = true
+			order = append(order, info.Symbol)
+		}
+	}
+	if len(requested) > 0 {
+		for _, r := range requested {
+			if strings.TrimSpace(r) != "" {
+				add(r)
+			}
+		}
+	} else {
+		for _, s := range discoverCachedSymbols(e.paths.CandlesDir, fromDate, toDate) {
+			add(s)
+		}
+		for _, s := range feed.DefaultUniverseReplayBasket {
+			add(s)
+		}
+	}
+	if len(order) == 0 {
+		for _, s := range feed.DefaultUniverseReplayBasket {
+			add(s)
+		}
+	}
+
+	out := make([]feed.UniverseSymbolSeries, 0, len(order))
+	for _, sym := range order {
+		info := instruments.Lookup(sym)
+		if sliced, _, ok := tryLoadSupersetCache(e.paths.CandlesDir, info.Symbol, fromDate, toDate); ok {
+			out = append(out, feed.UniverseSymbolSeries{Symbol: info.Symbol, Candles: sliced, Source: "KITE_HISTORICAL"})
+			continue
+		}
+		fetched, q, _ := e.loadHistoricalRange(ctx, info.Symbol, fromDate, toDate)
+		if q == "KITE_HISTORICAL" && len(fetched) >= 10 {
+			out = append(out, feed.UniverseSymbolSeries{Symbol: info.Symbol, Candles: fetched, Source: "KITE_HISTORICAL"})
+		} else {
+			sample := feed.BuildSampleRangeCandlesForSymbol(info.Symbol, fromDate, toDate, info.FallbackSpot, 13.4)
+			out = append(out, feed.UniverseSymbolSeries{Symbol: info.Symbol, Candles: sample, Source: "SYNTHETIC_SAMPLE"})
+		}
+	}
+	return out
+}
