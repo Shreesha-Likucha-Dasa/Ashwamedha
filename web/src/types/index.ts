@@ -280,6 +280,11 @@ export interface Settings {
   max_concurrent_baskets: number;
   phoenix_reserve_pct: number;
   bhavcopy_dir: string;
+  bhavcopy_auto_sync: boolean;
+  bhavcopy_sync_hhmm: string;
+  bhavcopy_sync_lookback_days: number;
+  bhavcopy_sync_fo_ban: boolean;
+  bhavcopy_sync_url_template: string;
   min_scanner_score: number;
   max_spread_pct_index: number;
   max_spread_pct_stock: number;
@@ -408,6 +413,25 @@ export interface InstrumentInfo {
   default_lot_size: number;
   default_strike_step: number;
   fallback_spot: number;
+}
+
+export interface BhavcopyStatus {
+  bhavcopy_dir: string;
+  available: boolean;
+  earliest_date?: string;
+  latest_date?: string;
+  file_count: number;
+  disk_size_mb: number;
+  skipped_corrupt: number;
+  in_progress: boolean;
+  auto_sync_enabled: boolean;
+  auto_sync_hhmm: string;
+  next_auto_sync_ist?: string;
+  last_sync_at?: string;
+  last_result?: string;
+  last_error?: string;
+  fo_ban_latest_date?: string;
+  fo_ban_count: number;
 }
 
 export interface JournalPayload {

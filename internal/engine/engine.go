@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,17 @@ type Engine struct {
 
 	subMu sync.Mutex
 	subs  map[chan []byte]struct{}
+
+	bhavMu             sync.Mutex
+	bhavSyncInProgress bool
+	bhavState          BhavcopySchedulerState
+	bhavHTTPClient     *http.Client
+	bhavSyncDelay      time.Duration
+	bhavSyncDelaySet   bool
+	bhavBanURL         string
+	banCachePath       string
+	banCacheMod        time.Time
+	banCacheMap        map[string]map[string]bool
 }
 
 func New(paths config.Paths, cfgMgr *config.Manager, st *store.Store, kc *kite.Client, unsafeLiveFlag bool) *Engine {
@@ -142,6 +154,7 @@ func New(paths config.Paths, cfgMgr *config.Manager, st *store.Store, kc *kite.C
 	e.sessions[models.ModeStress] = e.newSession(models.ModeStress, vClk, cfg.MaxDailyLossINR, false)
 
 	e.activeFeed = feed.NewLiveDryFeed(realClk, kc, cfg.Underlying, cfg.LotSize, cfg.SlippagePts, e.openSymbols, e.expiryPrefs)
+	e.loadBhavcopyState()
 	return e
 }
 
@@ -153,6 +166,7 @@ func (e *Engine) ReplaceStore(st *store.Store) {
 	e.sessions[models.ModeReplay] = e.newSession(models.ModeReplay, e.virtualClk, cfg.MaxDailyLossINR, false)
 	e.sessions[models.ModeStress] = e.newSession(models.ModeStress, e.virtualClk, cfg.MaxDailyLossINR, false)
 	e.mu.Unlock()
+	e.loadBhavcopyState()
 	e.broadcastState()
 }
 
@@ -407,7 +421,7 @@ func (e *Engine) StartReplayWithSource(ctx context.Context, fromDate, toDate str
 	}
 
 	srcMode := strings.ToLower(strings.TrimSpace(replaySource))
-	bhavDir := feed.DetectBhavcopyDir(cfg.BhavcopyDir)
+	bhavDir := feed.DetectBhavcopyDirWithData(cfg.BhavcopyDir, e.paths.DataDir)
 	if srcMode == "bhavcopy" && len(candles) == 0 && bhavDir != "" {
 		syms := symbols
 		if scope == "single" {
@@ -702,6 +716,7 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 	}
 	avail := e.availableFundsLocked(sess, cfg)
 	e.mu.RUnlock()
+	cfg = e.mergeRuntimeFOBan(cfg, now)
 
 	today := clock.TradingDateIST(now)
 	up, hasUniverse := af.(feed.UniverseProvider)
@@ -1078,6 +1093,8 @@ func (e *Engine) startLoopLocked(defaultInterval time.Duration) {
 				continue
 			}
 			if mode == models.ModeLiveDry {
+				// Public NSE archive post-market sync runs even if Kite session is expired; never runs during 09:15-15:45 IST.
+				e.maybeAutoSyncBhavcopy(e.realClk.Now())
 				// Auto-resume ONLY from local kite_config.json ModTime (zero CLI/network calls while paused).
 				e.mu.Lock()
 				resumed := e.checkAutoResumeLiveAuthLocked()
@@ -1312,6 +1329,9 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 	sess.lastSnapshot = snap
 	now := e.activeClk.Now()
 	sess.riskGuard.ResetDailyCounters(now)
+	e.mu.Unlock()
+	cfg = e.mergeRuntimeFOBan(cfg, now)
+	e.mu.Lock()
 
 	today := clock.TradingDateIST(now)
 	if sess.lastEntryDay != today {
@@ -2122,6 +2142,7 @@ func (e *Engine) maybeTriggerPhoenixRecovery(ctx context.Context, activeSnap *mo
 	}
 	avail := e.availableFundsLocked(sess, cfg)
 	e.mu.RUnlock()
+	cfg = e.mergeRuntimeFOBan(cfg, now)
 
 	if pending == nil {
 		return
@@ -3112,7 +3133,7 @@ func (e *Engine) State(ctx context.Context, runDoctor bool) models.DashboardStat
 	livePaused := e.liveAuthPaused
 	lastCP := e.lastCheckpointIST
 
-	bhavDir := feed.DetectBhavcopyDir(cfg.BhavcopyDir)
+	bhavDir := feed.DetectBhavcopyDirWithData(cfg.BhavcopyDir, e.paths.DataDir)
 	replaySrc := "candles"
 	if e.activeFeed != nil && (strings.Contains(strings.ToLower(e.activeFeed.Name()), "bhavcopy")) {
 		replaySrc = "bhavcopy"

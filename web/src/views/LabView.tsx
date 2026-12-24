@@ -13,11 +13,14 @@ import {
   Download,
   Trash2,
   Search,
+  RefreshCw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { apiFetch, downloadEventsLog } from '../lib/api';
 import { formatDateTimeIST, formatINR } from '../lib/format';
 import { HELP, STRESS_SCENARIOS } from '../data/helpText';
-import type { AIMode, DashboardState, EngineEvent, InstrumentInfo, StressScenario } from '../types';
+import type { AIMode, BhavcopyStatus, DashboardState, EngineEvent, InstrumentInfo, StressScenario } from '../types';
 import { InfoTooltip } from '../components/InfoTooltip';
 import { Sparkline } from '../components/Sparkline';
 
@@ -45,6 +48,72 @@ export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps
   const [evCategory, setEvCategory] = useState('ALL');
   const [evSearch, setEvSearch] = useState('');
   const [allRooms, setAllRooms] = useState(false);
+  const [bhavStatus, setBhavStatus] = useState<BhavcopyStatus | null>(null);
+  const [showSyncOpts, setShowSyncOpts] = useState(false);
+  const [syncLookback, setSyncLookback] = useState(7);
+  const [syncFrom, setSyncFrom] = useState('');
+  const [syncTo, setSyncTo] = useState('');
+  const [syncIncludeBan, setSyncIncludeBan] = useState(true);
+  const [syncForce, setSyncForce] = useState(false);
+  const [syncWasRunning, setSyncWasRunning] = useState(false);
+
+  const loadBhavStatus = async () => {
+    try {
+      const s = await apiFetch<BhavcopyStatus>('/api/bhavcopy/status');
+      setBhavStatus(s);
+      return s;
+    } catch {
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    loadBhavStatus();
+  }, []);
+
+  useEffect(() => {
+    if (!bhavStatus?.in_progress) {
+      if (syncWasRunning) {
+        setSyncWasRunning(false);
+        onToast(
+          bhavStatus?.last_error ? 'warn' : 'success',
+          `Bhavcopy sync finished: ${bhavStatus?.last_result || 'done'}${bhavStatus?.last_error ? ` (${bhavStatus.last_error})` : ''}`
+        );
+        onRefresh();
+      }
+      return;
+    }
+    setSyncWasRunning(true);
+    const id = setInterval(() => {
+      loadBhavStatus();
+    }, 1500);
+    return () => clearInterval(id);
+  }, [bhavStatus?.in_progress, bhavStatus?.last_result, bhavStatus?.last_error, syncWasRunning]);
+
+  const triggerSync = async (useRange: boolean) => {
+    try {
+      const payload: Record<string, unknown> = {
+        force: syncForce,
+        sync_fo_ban: syncIncludeBan,
+      };
+      if (useRange && (syncFrom || syncTo)) {
+        if (syncFrom) payload.from_date = syncFrom;
+        if (syncTo) payload.to_date = syncTo;
+      } else {
+        payload.lookback_days = syncLookback;
+      }
+      const res = await apiFetch<{ status: BhavcopyStatus }>('/api/bhavcopy/sync', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setBhavStatus(res.status);
+      setSyncWasRunning(true);
+      onToast('success', 'Bhavcopy sync started…');
+    } catch (e) {
+      onToast('warn', e instanceof Error ? e.message : 'Sync failed');
+      loadBhavStatus();
+    }
+  };
 
   const loadEvents = async (limitOverride = eventsLimit, catOverride = evCategory, qOverride = evSearch, allOverride = allRooms) => {
     try {
@@ -242,6 +311,113 @@ export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps
                 Option prices in 1-min candle replay are model-estimated (Black-Scholes). Use Real NSE Bhavcopy for Straddle Lab parity.
               </p>
             )}
+
+            {/* Compact Bhavcopy Archive Status + Manual Sync */}
+            <div className="rounded-xl bg-white/[0.025] border border-white/8 p-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[10px] font-mono text-zinc-300 leading-relaxed">
+                  {bhavStatus?.available ? (
+                    <>
+                      <span className="text-emerald-300 font-semibold">Bhavcopy Archive:</span>{' '}
+                      {bhavStatus.earliest_date} → {bhavStatus.latest_date} ({bhavStatus.file_count} days
+                      {bhavStatus.auto_sync_enabled ? ` · Auto-sync ${bhavStatus.auto_sync_hhmm} IST` : ' · Auto-sync Off'})
+                    </>
+                  ) : (
+                    <span className="text-zinc-400">Bhavcopy Archive: Empty ({bhavStatus?.bhavcopy_dir || 'auto'})</span>
+                  )}
+                  {bhavStatus?.fo_ban_latest_date && (
+                    <span className="block text-zinc-500">
+                      F&amp;O Ban: {bhavStatus.fo_ban_latest_date} ({bhavStatus.fo_ban_count})
+                      {bhavStatus.disk_size_mb > 0 ? ` · ${bhavStatus.disk_size_mb} MB` : ''}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!!bhavStatus?.in_progress}
+                    onClick={() => triggerSync(false)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/35 disabled:opacity-50 px-2.5 py-1 text-[10px] font-semibold text-emerald-200 transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${bhavStatus?.in_progress ? 'animate-spin' : ''}`} />
+                    {bhavStatus?.in_progress ? 'Syncing…' : 'Sync Now'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSyncOpts((v) => !v)}
+                    className="inline-flex items-center gap-0.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 px-2 py-1 text-[10px] text-zinc-300"
+                  >
+                    Options
+                    {showSyncOpts ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                  </button>
+                </div>
+              </div>
+              {showSyncOpts && (
+                <div className="pt-2 border-t border-white/8 space-y-2">
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="text-[10px] text-zinc-400">
+                      Lookback (d)
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={syncLookback}
+                        onChange={(e) => setSyncLookback(Number(e.target.value))}
+                        className="mt-0.5 w-full rounded-lg bg-[#0D1119] border border-white/10 px-2 py-1 text-[10px] font-mono text-white"
+                      />
+                    </label>
+                    <label className="text-[10px] text-zinc-400">
+                      From
+                      <input
+                        type="date"
+                        value={syncFrom}
+                        onChange={(e) => setSyncFrom(e.target.value)}
+                        className="mt-0.5 w-full rounded-lg bg-[#0D1119] border border-white/10 px-2 py-1 text-[10px] font-mono text-white"
+                      />
+                    </label>
+                    <label className="text-[10px] text-zinc-400">
+                      To
+                      <input
+                        type="date"
+                        value={syncTo}
+                        onChange={(e) => setSyncTo(e.target.value)}
+                        className="mt-0.5 w-full rounded-lg bg-[#0D1119] border border-white/10 px-2 py-1 text-[10px] font-mono text-white"
+                      />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-300">
+                    <div className="flex items-center gap-3">
+                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={syncIncludeBan}
+                          onChange={(e) => setSyncIncludeBan(e.target.checked)}
+                          className="accent-indigo-500"
+                        />
+                        Include F&amp;O Ban
+                      </label>
+                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={syncForce}
+                          onChange={(e) => setSyncForce(e.target.checked)}
+                          className="accent-amber-500"
+                        />
+                        Force Re-download
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!!bhavStatus?.in_progress}
+                      onClick={() => triggerSync(true)}
+                      className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-2.5 py-1 text-[10px] font-semibold text-white"
+                    >
+                      Sync Range
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="space-y-2">

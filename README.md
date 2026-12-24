@@ -166,7 +166,12 @@ Every knob below is safe to experiment with. Defaults match `config.DefaultSetti
 | `ai_provider` | `"gemini"` | Selects `"gemini"` (fast scans) or `"claude"` (deep audits) when `ai_mode: "live"`. | Models default to `gemini-2.5-flash` / `claude-sonnet-4-20250514`. |
 | `ai_scan_interval_min` | `20` | Interval between async AI macro regime checks in continuous/replay loops. | `>= 5` min. AI never places orders directly. |
 | `gemini_api_key` / `claude_api_key` | `""` | Stored locally in `data/settings.json` (masked in browser UI, preserved on preset reset). | Never committed to git (`data/` is `.gitignore`d). |
-| `bhavcopy_dir` | `""` *(auto-detect)* | Optional folder containing UDiFF `*_fo_bhavcopy.zip` archives for exact real-option Replay in Lab. | Leave blank to auto-detect; falls back to Kite 1-min candles + synthetic option pricing. |
+| `bhavcopy_dir` | `""` *(auto-detect)* | Optional folder containing UDiFF Bhavcopy archives (normalized `YYYY-MM-DD_*_fo_bhavcopy.zip` or raw `BhavCopy_NSE_FO_0_0_0_YYYYMMDD_F_0000.csv.zip`, searched recursively across `2026/`, `2027/`, etc.). | Checks `bhavcopy_dir`, then `KITEEDGE_BHAVCOPY_DIR`, then `../trading-strategies/nse_fo_bhavcopy`, then `<data_dir>/bhavcopy`. |
+| `bhavcopy_auto_sync` | `true` | Automatically downloads missing NSE F&O Bhavcopy archives once per trading day after market close (never during `09:15–15:45 IST`, weekends, or NSE holidays; at most 1 retry `+60m`). | Toggle `false` on Android if you want to save mobile data or run offline. |
+| `bhavcopy_sync_hhmm` | `"19:00"` | Post-market IST time to check NSE for today's published UDiFF archive. | Keep `"18:30"`–`"20:00"` IST (NSE typically publishes around 18:00–19:00 IST). |
+| `bhavcopy_sync_lookback_days` | `7` | Missed calendar days scanned on each sync to fill weekday gaps automatically when laptop/phone was off. | `1–365`. Increase temporarily when backfilling a full month or year. |
+| `bhavcopy_sync_fo_ban` | `true` | Fetches daily NSE `fo_secban.csv`, deduplicates into `<bhavcopy_dir>/fo_ban_history.csv`, and merges today's banned stocks at runtime. | Leave `true` so F&O ban checks stay fresh without editing `fno_ban_list` manually. |
+| `bhavcopy_sync_url_template` | `https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{YYYYMMDD}_F_0000.csv.zip` | Download URL template supporting `{YYYY}`, `{MM}`, `{DD}`, and `{YYYYMMDD}`. | Override only if NSE changes archive URLs or when pointing at a local mirror. |
 | `replay_auto_unlock_next_day` | `true` | In multi-day **Replay only**, lets the Kill Switch halt the breached day and auto-unlock next morning so long backtests finish. | **Never** affects Live Dry-Run or Stress. |
 
 ---
@@ -224,11 +229,12 @@ Every knob below is safe to experiment with. Defaults match `config.DefaultSetti
 ### CLI Flags, Subcommands & Env Vars
 - **Flags:** `--data-dir`, `--local`, `--tailscale`, `--funnel`, `--hostname`, `--kite-bin`, `--mode`, `--ai`, `--replay-date`, `--scenario` (`flash_crash`, `vix_surge`, `whipsaw_chop`, `ai_outage`, `illiquid_exit`), `--set-pin`, `--print-pin`, `--unsafe-live`
 - **Subcommands:** `export`, `import`
-- **Env vars:** `KITE_CONFIG`, `KITEEDGE_PIN`, `KITEEDGE_HOSTNAME`, `KITEEDGE_DATA_DIR`, `KITEEDGE_PORT`, `KITEEDGE_FORCE_PROXY`, `TS_AUTHKEY`, `ANDROID_SERIAL`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
+- **Env vars:** `KITE_CONFIG`, `KITEEDGE_PIN`, `KITEEDGE_HOSTNAME`, `KITEEDGE_DATA_DIR`, `KITEEDGE_PORT`, `KITEEDGE_FORCE_PROXY`, `KITEEDGE_BHAVCOPY_DIR`, `TS_AUTHKEY`, `ANDROID_SERIAL`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
 
 ### Key HTTP / WebSocket Routes
 - **Health & Auth:** `GET /api/healthz`, `POST /api/auth/verify`
 - **State & Controls:** `GET /api/state`, `GET /api/ws`, `POST /api/live/check`, `POST /api/mode` (`replay_scope: "universe" | "single"`, `replay_source: "bhavcopy" | "candles"`, `symbols`), `POST /api/sim/control`, `POST /api/strategy/control`, `POST /api/underlying`
+- **Bhavcopy Sync:** `GET /api/bhavcopy/status`, `POST /api/bhavcopy/sync` (`lookback_days`, `from_date`, `to_date`, `force`, `sync_fo_ban`; returns `409` when busy)
 - **Scanner & Phoenix:** `GET /api/instruments`, `GET /api/scanner`, `POST /api/scanner/run`, `GET /api/phoenix`
 - **Settings & Presets:** `GET/PUT /api/settings`, `POST /api/settings/preset` (`{"preset":"default"}` or `{"preset":"preset_b_12_5l"}`, keeps `allow_live: false`)
 - **Kill Switch & AI:** `POST /api/kill-switch/trip`, `POST /api/kill-switch/reset`, `GET /api/ai/regimes?mode=`, `POST /api/ai/check`, `POST /api/ai/report`

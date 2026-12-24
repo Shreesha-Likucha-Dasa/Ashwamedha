@@ -262,6 +262,37 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, s.engine.State(r.Context(), false))
 	}))
 
+	mux.HandleFunc("GET /api/bhavcopy/status", auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.engine.BhavcopyStatus())
+	}))
+
+	mux.HandleFunc("POST /api/bhavcopy/sync", auth(func(w http.ResponseWriter, r *http.Request) {
+		var req models.BhavcopySyncRequest
+		if r.Body != nil {
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil && err != io.EOF {
+				writeJSONError(w, http.StatusBadRequest, "Invalid sync request JSON.")
+				return
+			}
+		}
+		st, err := s.engine.StartBhavcopySync(req)
+		if err != nil {
+			if err == engine.ErrBhavcopySyncBusy {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":  err.Error(),
+					"status": st,
+				})
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":      true,
+			"started": true,
+			"status":  st,
+		})
+	}))
+
 	mux.HandleFunc("GET /api/settings", auth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.cfgMgr.Redacted())
 	}))

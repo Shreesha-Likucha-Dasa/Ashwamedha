@@ -88,6 +88,11 @@ func DefaultSettings() models.Settings {
 		MaxConcurrentBaskets:     4,
 		PhoenixReservePct:        30.0,
 		BhavcopyDir:              "",
+		BhavcopyAutoSync:         true,
+		BhavcopySyncHHMM:         "19:00",
+		BhavcopySyncLookbackDays: 7,
+		BhavcopySyncFOBan:        true,
+		BhavcopySyncURLTemplate:  models.DefaultBhavcopySyncURLTemplate,
 		ScannerIntervalMin:       5,
 		MinScannerScore:          68,
 		MaxSpreadPctIndex:        1.5,
@@ -207,6 +212,15 @@ func sanitize(s *models.Settings) {
 	}
 	if s.PhoenixReservePct < 0 || s.PhoenixReservePct > 60 {
 		s.PhoenixReservePct = 30.0
+	}
+	if strings.TrimSpace(s.BhavcopySyncHHMM) == "" {
+		s.BhavcopySyncHHMM = "19:00"
+	}
+	if s.BhavcopySyncLookbackDays < 1 || s.BhavcopySyncLookbackDays > 365 {
+		s.BhavcopySyncLookbackDays = 7
+	}
+	if strings.TrimSpace(s.BhavcopySyncURLTemplate) == "" {
+		s.BhavcopySyncURLTemplate = models.DefaultBhavcopySyncURLTemplate
 	}
 	if s.ScannerIntervalMin < 1 || s.ScannerIntervalMin > 60 {
 		s.ScannerIntervalMin = 5

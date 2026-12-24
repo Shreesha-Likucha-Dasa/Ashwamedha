@@ -435,6 +435,41 @@ type ChargesBreakdown struct {
 	Source      string  `json:"source"` // kite-cli or local-formula
 }
 
+// Bhavcopy archive defaults shared across config, feed, and API.
+const (
+	DefaultBhavcopySyncURLTemplate = "https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{YYYYMMDD}_F_0000.csv.zip"
+	DefaultFOBanURL                = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
+)
+
+// BhavcopyStatus describes local archive health and automatic/manual sync state.
+type BhavcopyStatus struct {
+	BhavcopyDir     string `json:"bhavcopy_dir"`
+	Available       bool   `json:"available"`
+	EarliestDate    string `json:"earliest_date,omitempty"`
+	LatestDate      string `json:"latest_date,omitempty"`
+	FileCount       int    `json:"file_count"`
+	DiskSizeMB      float64 `json:"disk_size_mb"`
+	SkippedCorrupt  int    `json:"skipped_corrupt"`
+	InProgress      bool   `json:"in_progress"`
+	AutoSyncEnabled bool   `json:"auto_sync_enabled"`
+	AutoSyncHHMM    string `json:"auto_sync_hhmm"`
+	NextAutoSyncIST string `json:"next_auto_sync_ist,omitempty"`
+	LastSyncAt      string `json:"last_sync_at,omitempty"`
+	LastResult      string `json:"last_result,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	FOBanLatestDate string `json:"fo_ban_latest_date,omitempty"`
+	FOBanCount      int    `json:"fo_ban_count"`
+}
+
+// BhavcopySyncRequest represents the payload accepted by POST /api/bhavcopy/sync.
+type BhavcopySyncRequest struct {
+	LookbackDays int    `json:"lookback_days,omitempty"`
+	FromDate     string `json:"from_date,omitempty"`
+	ToDate       string `json:"to_date,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+	SyncFOBan    *bool  `json:"sync_fo_ban,omitempty"`
+}
+
 // Settings holds user-configurable local parameters persisted in data/settings.json.
 type Settings struct {
 	AllowLive                bool            `json:"allow_live"` // Second gate; requires --unsafe-live flag too
@@ -448,6 +483,11 @@ type Settings struct {
 	MaxConcurrentBaskets     int             `json:"max_concurrent_baskets"` // default 4 (1-6)
 	PhoenixReservePct        float64         `json:"phoenix_reserve_pct"`    // default 30.0 (0-60)
 	BhavcopyDir              string          `json:"bhavcopy_dir"`           // optional local UDiFF Bhavcopy ZIP directory
+	BhavcopyAutoSync         bool            `json:"bhavcopy_auto_sync"`     // default true (post-market daily sync)
+	BhavcopySyncHHMM         string          `json:"bhavcopy_sync_hhmm"`     // default "19:00" IST
+	BhavcopySyncLookbackDays int             `json:"bhavcopy_sync_lookback_days"` // default 7 (1-365)
+	BhavcopySyncFOBan        bool            `json:"bhavcopy_sync_fo_ban"`   // default true (sync fo_secban.csv)
+	BhavcopySyncURLTemplate  string          `json:"bhavcopy_sync_url_template"` // supports {YYYY},{MM},{DD},{YYYYMMDD}
 	ScannerIntervalMin       int             `json:"scanner_interval_min"`   // default 5 (live-dry)
 	MinScannerScore          int             `json:"min_scanner_score"`      // default 68
 	MaxSpreadPctIndex        float64         `json:"max_spread_pct_index"`   // default 1.5

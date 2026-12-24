@@ -594,9 +594,50 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             <Field label="Phoenix Reserve %" help="Share of equity held back strictly for active Phoenix recovery rounds & MTM cushions so fresh Round-0 entries never starve recovery (default 30%).">
               <input type="number" min={0} max={60} step={5} value={form.phoenix_reserve_pct} onChange={(e) => setForm({ ...form, phoenix_reserve_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
-            <Field label="Bhavcopy Archive Dir" help="Optional local folder of UDiFF NSE F&O *_fo_bhavcopy.zip files used by Real Bhavcopy Replay in Lab (auto-detected if blank).">
+            <Field label="Bhavcopy Archive Dir" help="Optional local folder of UDiFF Bhavcopy ZIP files (auto-detects KITEEDGE_BHAVCOPY_DIR, sibling repo, or <data_dir>/bhavcopy if blank).">
               <input type="text" placeholder="auto-detect" value={form.bhavcopy_dir || ''} onChange={(e) => setForm({ ...form, bhavcopy_dir: e.target.value })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
+            <Field label="Auto-Sync Bhavcopy" help="Runs once per trading day post-market (never during 09:15–15:45 IST, weekends, or NSE holidays) with at most 1 retry (+60m). Toggle off on Android to save data.">
+              <label className="flex items-center gap-2 h-[34px] rounded-xl bg-[#0D1119] border border-white/10 px-3 text-xs text-zinc-200 cursor-pointer">
+                <input type="checkbox" checked={!!form.bhavcopy_auto_sync} onChange={(e) => setForm({ ...form, bhavcopy_auto_sync: e.target.checked })} className="accent-emerald-500" />
+                <span>{form.bhavcopy_auto_sync ? 'ON (Daily)' : 'OFF'}</span>
+              </label>
+            </Field>
+            <Field label="Sync Time (HH:MM IST)" help="Time after NSE publishes daily UDiFF F&O Bhavcopy (default 19:00 IST).">
+              <input type="text" value={form.bhavcopy_sync_hhmm || '19:00'} onChange={(e) => setForm({ ...form, bhavcopy_sync_hhmm: e.target.value })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Sync Lookback (days)" help="Missed calendar days checked on each sync (range 1–365, default 7) to fill weekday gaps automatically.">
+              <input type="number" min={1} max={365} value={form.bhavcopy_sync_lookback_days ?? 7} onChange={(e) => setForm({ ...form, bhavcopy_sync_lookback_days: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Sync F&O Ban CSV" help="Fetches daily NSE fo_secban.csv into <bhavcopy_dir>/fo_ban_history.csv and merges today's banned stocks at runtime.">
+              <label className="flex items-center gap-2 h-[34px] rounded-xl bg-[#0D1119] border border-white/10 px-3 text-xs text-zinc-200 cursor-pointer">
+                <input type="checkbox" checked={!!form.bhavcopy_sync_fo_ban} onChange={(e) => setForm({ ...form, bhavcopy_sync_fo_ban: e.target.checked })} className="accent-indigo-500" />
+                <span>{form.bhavcopy_sync_fo_ban ? 'ON' : 'OFF'}</span>
+              </label>
+            </Field>
+            <div className="col-span-2 sm:col-span-3">
+              <Field label="Bhavcopy URL Template" help="Configurable NSE UDiFF archive template supporting {YYYY}, {MM}, {DD}, and {YYYYMMDD}.">
+                <input type="text" value={form.bhavcopy_sync_url_template || ''} onChange={(e) => setForm({ ...form, bhavcopy_sync_url_template: e.target.value })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+              </Field>
+            </div>
+            <div className="col-span-2 sm:col-span-1 flex items-end">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await apiFetch('/api/bhavcopy/sync', { method: 'POST', body: JSON.stringify({ lookback_days: form.bhavcopy_sync_lookback_days || 7, sync_fo_ban: !!form.bhavcopy_sync_fo_ban }) });
+                    onToast('success', 'Bhavcopy sync started in background (check Lab for progress).');
+                    onRefresh();
+                  } catch (e) {
+                    onToast('warn', e instanceof Error ? e.message : 'Bhavcopy sync failed');
+                  }
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 h-[34px] rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/35 px-3 text-xs font-semibold text-emerald-200 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Sync Bhavcopy Now
+              </button>
+            </div>
             <Field label="Scanner Interval (min)" help="Cadence for 2-stage NIFTY 50 scan in Live Dry-Run (1–60 min, default 5 min; 15 virtual min in Replay).">
               <input type="number" min={1} max={60} value={form.scanner_interval_min} onChange={(e) => setForm({ ...form, scanner_interval_min: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>

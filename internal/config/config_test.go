@@ -54,20 +54,28 @@ func TestDefaultSettingsMatchMix1PresetBNC(t *testing.T) {
 			cfg.LiveCadenceMode, cfg.ScheduledCheckpointsIST, cfg.EODDecisionHHMM, cfg.EvalSLEODOnly, cfg.EntryStartHHMM)
 	}
 
+	if !cfg.BhavcopyAutoSync || cfg.BhavcopySyncHHMM != "19:00" || cfg.BhavcopySyncLookbackDays != 7 ||
+		!cfg.BhavcopySyncFOBan || cfg.BhavcopySyncURLTemplate != models.DefaultBhavcopySyncURLTemplate {
+		t.Fatalf("unexpected bhavcopy sync defaults: auto=%v hhmm=%s lb=%d ban=%v tmpl=%s",
+			cfg.BhavcopyAutoSync, cfg.BhavcopySyncHHMM, cfg.BhavcopySyncLookbackDays, cfg.BhavcopySyncFOBan, cfg.BhavcopySyncURLTemplate)
+	}
+
 	// Verify sanitize() restores Mix 1 + Preset B-NC fallbacks for invalid/out-of-range fields.
 	bad := models.Settings{
-		MaxConcurrentBaskets:   99,
-		P5CombSLPct:            -5,
-		PhoenixMaxCycleLossINR: -1,
-		MaxDailyLossINR:        0,
-		NRMLMaxDailyLossINR:    0,
-		MarginCapitalINR:       0,
-		DefaultProduct:         "INVALID",
+		MaxConcurrentBaskets:     99,
+		P5CombSLPct:              -5,
+		PhoenixMaxCycleLossINR:   -1,
+		MaxDailyLossINR:          0,
+		NRMLMaxDailyLossINR:      0,
+		MarginCapitalINR:         0,
+		DefaultProduct:           "INVALID",
+		BhavcopySyncLookbackDays: 999,
 	}
 	sanitize(&bad)
 	if bad.MaxConcurrentBaskets != 4 || bad.P5CombSLPct != 0.0 || bad.PhoenixMaxCycleLossINR != 100000 ||
 		bad.MaxDailyLossINR != 15000 || bad.NRMLMaxDailyLossINR != 45000 || bad.MarginCapitalINR != 1250000 ||
-		bad.DefaultProduct != models.ProductNRML {
+		bad.DefaultProduct != models.ProductNRML || bad.BhavcopySyncLookbackDays != 7 ||
+		bad.BhavcopySyncHHMM != "19:00" || bad.BhavcopySyncURLTemplate != models.DefaultBhavcopySyncURLTemplate {
 		t.Fatalf("unexpected sanitize fallbacks: %+v", bad)
 	}
 	if !reflect.DeepEqual(bad.EnabledStrategies, wantStrategies) {
