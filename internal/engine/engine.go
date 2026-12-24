@@ -1584,7 +1584,7 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 				entryBasePts := initDebit / float64(leg.Quantity)
 				otherLegExitPts := (entryBasePts - leg.EntryPrice) + (grpReal / float64(leg.Quantity))
 				lockPrice := strategy.ComputeP2MFELockPrice(entryBasePts, otherLegExitPts)
-				if lockPrice > leg.StopLossPrice {
+				if lockPrice > leg.StopLossPrice && snap.Source != "bhavcopy" {
 					leg.StopLossPrice = lockPrice
 					leg.GTTTriggerPrice = lockPrice
 					if leg.Product == models.ProductNRML {
@@ -1758,19 +1758,6 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 			e.mu.RLock()
 		}
 	}
-	if allowEntries && cfg.ReentryCooldownMin > 0 && !sess.lastExitTime.IsZero() && now.Sub(sess.lastExitTime) < time.Duration(cfg.ReentryCooldownMin)*time.Minute {
-		allowEntries = false
-		skipKey := fmt.Sprintf("cd:%d", sess.lastExitTime.Unix())
-		if sess.lastSkipLogKey != skipKey && len(openSnapshot) == 0 {
-			remMin := int(math.Ceil((time.Duration(cfg.ReentryCooldownMin)*time.Minute - now.Sub(sess.lastExitTime)).Minutes()))
-			e.mu.RUnlock()
-			e.mu.Lock()
-			sess.lastSkipLogKey = skipKey
-			e.emitEventLocked("INFO", "RISK", fmt.Sprintf("[%s] Re-entry cooldown active (~%dm left after last exit).", mode, max(1, remMin)), "")
-			e.mu.Unlock()
-			e.mu.RLock()
-		}
-	}
 	lastScanAt := sess.lastScanAt
 	e.mu.RUnlock()
 
@@ -1843,6 +1830,26 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 			e.emitEventLocked("CRITICAL", "EXIT", fmt.Sprintf("[%s] Halted remaining wing exits after short buyback %s failed — keeping hedges intact!", mode, ex.Tradingsymbol), "")
 			e.mu.Unlock()
 		}
+	}
+
+	if snap.Source == "bhavcopy" {
+		e.applyP2LockNextBar()
+	}
+
+	// Checked after exits, so a leg closed in this step also starts the re-entry cooldown.
+	if allowEntries && cfg.ReentryCooldownMin > 0 {
+		cooldown := time.Duration(cfg.ReentryCooldownMin) * time.Minute
+		e.mu.Lock()
+		if !sess.lastExitTime.IsZero() && now.Sub(sess.lastExitTime) < cooldown {
+			allowEntries = false
+			skipKey := fmt.Sprintf("cd:%d", sess.lastExitTime.Unix())
+			if sess.lastSkipLogKey != skipKey && len(openSnapshot) == 0 {
+				remMin := int(math.Ceil((cooldown - now.Sub(sess.lastExitTime)).Minutes()))
+				sess.lastSkipLogKey = skipKey
+				e.emitEventLocked("INFO", "RISK", fmt.Sprintf("[%s] Re-entry cooldown active (~%dm left after last exit).", mode, max(1, remMin)), "")
+			}
+		}
+		e.mu.Unlock()
 	}
 
 	// 6. Entry Selection:
@@ -2264,88 +2271,75 @@ func (e *Engine) maybeTriggerPhoenixRecovery(ctx context.Context, activeSnap *mo
 	e.mu.RUnlock()
 	cfg = e.mergeRuntimeFOBan(cfg, now)
 
-	// Oldest READY cycle wins; a cycle still waiting for its DTE window must not block newer ones.
-	var pending *models.PhoenixCycle
-	var recSnap *models.MarketSnapshot
+	// Cycles are tried oldest first. One that is not ready or is refused does not block newer ones;
+	// at most one recovery is submitted per step.
 	for i := range waiting {
-		snap := e.snapshotForSymbol(ctx, waiting[i].Underlying, activeSnap, now, product, cfg, mode)
-		if phoenixCycleReady(waiting[i], snap, now) {
-			pending, recSnap = &waiting[i], snap
-			break
+		pending := &waiting[i]
+		recSnap := e.snapshotForSymbol(ctx, pending.Underlying, activeSnap, now, product, cfg, mode)
+		if !phoenixCycleReady(*pending, recSnap, now) {
+			continue
 		}
-	}
-	if pending == nil {
-		return
-	}
 
-	deferBlock := func(category, reason string) {
-		e.mu.Lock()
-		if sess.phoenixRetryAfter == nil {
-			sess.phoenixRetryAfter = make(map[string]time.Time)
+		deferBlock := func(category, reason string) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if sess.phoenixRetryAfter == nil {
+				sess.phoenixRetryAfter = make(map[string]time.Time)
+			}
+			if sess.phoenixLastBlockKey == nil {
+				sess.phoenixLastBlockKey = make(map[string]string)
+			}
+			sess.phoenixRetryAfter[pending.CycleID] = now.Add(15 * time.Minute)
+			dedupKey := today + "|" + reason
+			if sess.phoenixLastBlockKey[pending.CycleID] != dedupKey {
+				sess.phoenixLastBlockKey[pending.CycleID] = dedupKey
+				e.emitEventLocked("WARN", category, fmt.Sprintf("[%s] Deferred Phoenix R%d (%s %s): %s (retry in 15m)", mode, pending.RoundCurrent+1, pending.Underlying, pending.Strategy, reason), "")
+			}
 		}
-		if sess.phoenixLastBlockKey == nil {
-			sess.phoenixLastBlockKey = make(map[string]string)
-		}
-		sess.phoenixRetryAfter[pending.CycleID] = now.Add(15 * time.Minute)
-		dedupKey := today + "|" + reason
-		if sess.phoenixLastBlockKey[pending.CycleID] != dedupKey {
-			sess.phoenixLastBlockKey[pending.CycleID] = dedupKey
-			e.emitEventLocked("WARN", category, fmt.Sprintf("[%s] Deferred Phoenix R%d (%s %s): %s (retry in 15m)", mode, pending.RoundCurrent+1, pending.Underlying, pending.Strategy, reason), "")
-		}
-		e.mu.Unlock()
-	}
 
-	// Strictly enforce max_concurrent_baskets AND reentry_cooldown_min on Phoenix recovery rounds!
-	if openBaskets >= cfg.MaxConcurrentBaskets {
-		deferBlock("PHOENIX", fmt.Sprintf("max_concurrent_baskets reached (%d/%d)", openBaskets, cfg.MaxConcurrentBaskets))
-		return
-	}
-	e.mu.RLock()
-	lastExit := sess.lastExitTime
-	e.mu.RUnlock()
-	if cfg.ReentryCooldownMin > 0 && !lastExit.IsZero() && now.Sub(lastExit) < time.Duration(cfg.ReentryCooldownMin)*time.Minute {
-		return
-	}
-
-	baseQty := max(1, pending.BaseLots) * recSnap.LotSize
-	recIntents := strategy.BuildPhoenixRecoveryIntents(*pending, recSnap, cfg, product, baseQty)
-	if len(recIntents) == 0 {
-		return
-	}
-
-	// Enforce Delivery AND 5-level Liquidity Guard on EVERY recovery leg!
-	for i := range recIntents {
-		in := &recIntents[i]
-		dv := risk.CheckDelivery(risk.CutoffEvalTime(now, recSnap.Source), recSnap.IsStock, in.TransactionType, in.Expiry, cfg)
-		if !dv.AllowEntry {
-			deferBlock("DELIVERY", dv.Reason)
+		// Strictly enforce max_concurrent_baskets AND reentry_cooldown_min on Phoenix recovery rounds!
+		if openBaskets >= cfg.MaxConcurrentBaskets {
+			deferBlock("PHOENIX", fmt.Sprintf("max_concurrent_baskets reached (%d/%d)", openBaskets, cfg.MaxConcurrentBaskets))
 			return
 		}
-		if q, ok := recSnap.Quotes[in.Tradingsymbol]; ok {
-			lr := risk.CheckEntryLiquidity(q, in.TransactionType, in.Quantity, recSnap.IsStock, cfg)
-			if !lr.Allowed {
-				deferBlock("RISK", fmt.Sprintf("Liquidity guard blocked %s: %s", in.Tradingsymbol, lr.Reason))
+		e.mu.RLock()
+		lastExit := sess.lastExitTime
+		openCopy := append([]models.PositionLeg(nil), sess.openLegs...)
+		e.mu.RUnlock()
+		if cfg.ReentryCooldownMin > 0 && !lastExit.IsZero() && now.Sub(lastExit) < time.Duration(cfg.ReentryCooldownMin)*time.Minute {
+			return
+		}
+
+		baseQty := max(1, pending.BaseLots) * recSnap.LotSize
+		recIntents := strategy.BuildPhoenixRecoveryIntents(*pending, recSnap, cfg, product, baseQty)
+		if len(recIntents) == 0 {
+			continue
+		}
+		if reason, category := e.checkRecoveryLegs(sess, recSnap, cfg, recIntents, openCopy, now); reason != "" {
+			deferBlock(category, reason)
+			continue
+		}
+		estMargin := estimateRequiredMargin(pending.Strategy, recIntents, recSnap)
+		if estMargin > avail {
+			deferBlock("PHOENIX", fmt.Sprintf("needs ₹%.0f, available ₹%.0f", estMargin, avail))
+			continue
+		}
+
+		// Do NOT advance RoundCurrent or Status here! finalizeFilledOrder updates cycle ONLY on confirmed fill.
+		e.mu.Lock()
+		sess.groupMargins[recIntents[0].GroupID] = estMargin
+		e.emitEventLocked("INFO", "PHOENIX", fmt.Sprintf("[%s] Attempting Phoenix Round %d/%d for %s %s (remaining loss ₹%.0f)", mode, pending.RoundCurrent+1, pending.RoundMaxPlanned, pending.Underlying, pending.Strategy, pending.CumulativeLoss), "")
+		e.mu.Unlock()
+		for n, in := range recIntents {
+			if !e.executeIntent(ctx, recSnap, cfg, in) {
+				if n > 0 {
+					e.unwindHalfRecovery(ctx, sess, recSnap, cfg, *pending, recIntents[0].GroupID, in.Tradingsymbol)
+				}
+				deferBlock("PHOENIX", fmt.Sprintf("order rejected for %s", in.Tradingsymbol))
 				return
 			}
-			in.LimitPrice = lr.CappedLimit
 		}
-	}
-
-	estMargin := estimateRequiredMargin(pending.Strategy, recIntents, recSnap)
-	if estMargin > avail {
-		deferBlock("PHOENIX", fmt.Sprintf("needs ₹%.0f, available ₹%.0f", estMargin, avail))
 		return
-	}
-
-	// Do NOT advance RoundCurrent or Status here! finalizeFilledOrder updates cycle ONLY on confirmed fill.
-	e.mu.Lock()
-	e.emitEventLocked("INFO", "PHOENIX", fmt.Sprintf("[%s] Attempting Phoenix Round %d/%d for %s %s (remaining loss ₹%.0f)", mode, pending.RoundCurrent+1, pending.RoundMaxPlanned, pending.Underlying, pending.Strategy, pending.CumulativeLoss), "")
-	e.mu.Unlock()
-	for _, in := range recIntents {
-		if !e.executeIntent(ctx, recSnap, cfg, in) {
-			deferBlock("PHOENIX", fmt.Sprintf("order rejected for %s", in.Tradingsymbol))
-			return
-		}
 	}
 }
 
@@ -2362,10 +2356,17 @@ func estimateRequiredMargin(strat models.StrategyID, intents []models.OrderInten
 		isStock = snap.IsStock
 	}
 	debit := 0.0
+	shorts := 0
 	for _, in := range intents {
 		if !in.IsExit {
 			debit += in.LimitPrice * float64(in.Quantity)
+			if in.TransactionType == "SELL" {
+				shorts++
+			}
 		}
+	}
+	if intents[0].PhoenixRound > 0 && shorts > 0 && risk.IsLongDebitStrategy(strat) {
+		return risk.EstimateRecoveryShortMargin(isStock, spot, qty, lots, shorts)
 	}
 	return risk.EstimateStrategyMargin(strat, isStock, spot, qty, lots, debit)
 }
@@ -2390,6 +2391,8 @@ func (e *Engine) marginUsedLocked(sess *modeSession) float64 {
 		lots  int
 		qty   int
 		debit float64
+		// short legs of a Phoenix recovery round
+		recShorts int
 	}{}
 	for _, l := range sess.openLegs {
 		if l.Status != "OPEN" && l.Status != "EXIT_PENDING_MANUAL" {
@@ -2408,6 +2411,8 @@ func (e *Engine) marginUsedLocked(sess *modeSession) float64 {
 		}
 		if l.Side == "BUY" {
 			g.debit += l.EntryPrice * float64(l.Quantity)
+		} else if l.PhoenixRound > 0 {
+			g.recShorts++
 		}
 		groups[l.GroupID] = g
 	}
@@ -2434,6 +2439,10 @@ func (e *Engine) marginUsedLocked(sess *modeSession) float64 {
 		} else if sess.lastSnapshot != nil {
 			spot = sess.lastSnapshot.Spot
 			isStock = sess.lastSnapshot.IsStock
+		}
+		if g.recShorts > 0 && risk.IsLongDebitStrategy(g.strat) {
+			total += risk.EstimateRecoveryShortMargin(isStock, spot, g.qty, g.lots, g.recShorts)
+			continue
 		}
 		total += risk.EstimateStrategyMargin(g.strat, isStock, spot, g.qty, g.lots, g.debit)
 	}
@@ -2671,7 +2680,6 @@ func (e *Engine) executeIntent(ctx context.Context, snap *models.MarketSnapshot,
 	if intent.IsExit {
 		return e.executeSmartExit(ctx, snap, cfg, intent)
 	}
-	intent.Tag = kite.SanitizeTag(intent.Tag)
 	intent.LimitPrice = risk.SnapTick05(intent.LimitPrice)
 
 	e.mu.RLock()
@@ -2682,6 +2690,7 @@ func (e *Engine) executeIntent(ctx context.Context, snap *models.MarketSnapshot,
 	isVirt := e.activeClk.IsVirtual()
 	runSeq := e.runSeq
 	e.mu.RUnlock()
+	intent.Tag = e.orderTag(intent, now)
 
 	if err := sess.riskGuard.ValidateIntent(intent, cfg, openCopy); err != nil {
 		e.mu.Lock()
@@ -2819,7 +2828,7 @@ func (e *Engine) finalizeFilledOrder(ctx context.Context, now time.Time, mode mo
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	sess := e.sessLocked()
-	sess.riskGuard.RecordAcceptedOrder(intent.Tag)
+	sess.riskGuard.RecordAcceptedOrder(intent.Tag, intent.IsExit)
 	sess.totalCharges = round2(sess.totalCharges + ch.Total)
 
 	if !intent.IsExit {

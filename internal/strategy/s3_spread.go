@@ -75,7 +75,7 @@ func (s *S3Spread) Evaluate(ctx EvalContext) []models.OrderIntent {
 	if hedgeOff <= shortOff {
 		hedgeOff = shortOff + 2
 	}
-	groupID := fmt.Sprintf("S3-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("S3-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 	slPct := ctx.Settings.LegStopLossPct
 
 	if bullish {

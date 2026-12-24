@@ -87,7 +87,7 @@ func (s *S2LongStraddle) Evaluate(ctx EvalContext) []models.OrderIntent {
 		return nil
 	}
 
-	groupID := fmt.Sprintf("S2-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("S2-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 	slPct := math.Min(0.30, ctx.Settings.LegStopLossPct)
 	return []models.OrderIntent{
 		{

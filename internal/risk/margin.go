@@ -52,6 +52,16 @@ func EstimateStrategyMargin(strat models.StrategyID, isStock bool, spot float64,
 	}
 }
 
+// EstimateRecoveryShortMargin reserves margin for a P2/P3 recovery, whose legs are naked shorts rather
+// than a paid debit. A strangle uses the two-leg short estimate, a single leg the one-leg estimate.
+func EstimateRecoveryShortMargin(isStock bool, spot float64, qty, lots, shortLegs int) float64 {
+	strat := models.StrategyP4
+	if shortLegs >= 2 {
+		strat = models.StrategyP1
+	}
+	return EstimateStrategyMargin(strat, isStock, spot, qty, lots, 0)
+}
+
 // IsLongDebitStrategy returns true for strategies whose capital risk is defined by net option debit paid.
 func IsLongDebitStrategy(strat models.StrategyID) bool {
 	return strat == models.StrategyP2 || strat == models.StrategyP3 || strat == models.StrategyP5 || strat == models.StrategyS2

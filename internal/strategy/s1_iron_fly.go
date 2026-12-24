@@ -79,7 +79,7 @@ func (s *S1IronFly) Evaluate(ctx EvalContext) []models.OrderIntent {
 		return nil
 	}
 
-	groupID := fmt.Sprintf("S1-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("S1-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 	slPct := ctx.Settings.LegStopLossPct
 	if slPct < 0.20 {
 		slPct = 0.28

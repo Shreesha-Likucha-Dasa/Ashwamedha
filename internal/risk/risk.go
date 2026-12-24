@@ -233,12 +233,20 @@ func (g *Guard) ValidateIntent(intent models.OrderIntent, cfg models.Settings, o
 	return nil
 }
 
-// RecordAcceptedOrder tracks deduplication tag and daily order counter after execution.
-func (g *Guard) RecordAcceptedOrder(tag string) {
+func (g *Guard) HasSeenTag(tag string) bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.seenTags[tag]
+}
+
+// RecordAcceptedOrder tracks the deduplication tag; only entries count towards max_daily_orders.
+func (g *Guard) RecordAcceptedOrder(tag string, isExit bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if tag != "" {
 		g.seenTags[tag] = true
 	}
-	g.dailyOrders++
+	if !isExit {
+		g.dailyOrders++
+	}
 }

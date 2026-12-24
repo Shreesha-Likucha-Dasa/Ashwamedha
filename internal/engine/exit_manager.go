@@ -116,6 +116,7 @@ func (e *Engine) executeSmartExit(ctx context.Context, snap *models.MarketSnapsh
 	runSeq := e.runSeq
 	openCopy := append([]models.PositionLeg(nil), sess.openLegs...)
 	e.mu.RUnlock()
+	intent.Tag = e.orderTag(intent, now)
 
 	if err := sess.riskGuard.ValidateIntent(intent, cfg, openCopy); err != nil {
 		e.mu.Lock()
@@ -141,7 +142,6 @@ func (e *Engine) executeSmartExit(ctx context.Context, snap *models.MarketSnapsh
 		orderType = "MARKET"
 	}
 	intent.OrderType = orderType
-	intent.Tag = kite.SanitizeTag(intent.Tag)
 
 	gttFillBase := intent.LimitPrice
 	refBid, refAsk, ltp := intent.LimitPrice, intent.LimitPrice, intent.LimitPrice
@@ -322,7 +322,7 @@ func (e *Engine) chaseExistingExitOrder(ctx context.Context, snap *models.Market
 		exitSide = "SELL"
 	}
 	intent := models.OrderIntent{
-		Tag: kite.SanitizeTag("XG" + leg.Tradingsymbol), Strategy: leg.Strategy, GroupID: leg.GroupID,
+		Strategy: leg.Strategy, GroupID: leg.GroupID,
 		Underlying: leg.Underlying, CycleID: leg.CycleID, PhoenixRound: leg.PhoenixRound,
 		Exchange: leg.Exchange, Tradingsymbol: leg.Tradingsymbol, Strike: leg.Strike,
 		OptionType: leg.OptionType, Expiry: leg.Expiry, TransactionType: exitSide,
@@ -336,6 +336,7 @@ func (e *Engine) chaseExistingExitOrder(ctx context.Context, snap *models.Market
 	now := e.activeClk.Now()
 	runSeq := e.runSeq
 	e.mu.RUnlock()
+	intent.Tag = e.orderTag(intent, now)
 
 	dryRun := e.kiteClient.EffectiveDryRun()
 	if dryRun {

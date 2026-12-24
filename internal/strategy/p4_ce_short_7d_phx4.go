@@ -72,8 +72,8 @@ func (s *P4CEShort7DPhoenix4) Evaluate(ctx EvalContext) []models.OrderIntent {
 	}
 
 	slPrice := risk.SnapTick05(ce.Bid * 1.40) // exact 40% SL
-	groupID := fmt.Sprintf("P4-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
-	cycleID := fmt.Sprintf("CYC-P4-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("P4-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	cycleID := fmt.Sprintf("CYC-P4-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 
 	return []models.OrderIntent{{
 		Tag: makeTag("P4S", ctx.Snapshot.StepIndex, ce.Strike, "CE"),

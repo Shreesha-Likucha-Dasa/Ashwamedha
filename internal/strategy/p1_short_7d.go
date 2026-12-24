@@ -69,7 +69,7 @@ func (s *P1Short7D) Evaluate(ctx EvalContext) []models.OrderIntent {
 	ceSL := risk.SnapTick05(ce.Bid + slOff)
 	peSL := risk.SnapTick05(pe.Bid + slOff)
 	groupCredit := round2((ce.Bid + pe.Bid) * float64(qty))
-	groupID := fmt.Sprintf("P1-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("P1-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 
 	return []models.OrderIntent{
 		{

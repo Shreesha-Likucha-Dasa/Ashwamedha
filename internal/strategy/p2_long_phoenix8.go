@@ -110,8 +110,8 @@ func (s *P2LongPhoenix8) Evaluate(ctx EvalContext) []models.OrderIntent {
 	slOff := y * 0.50
 	ceSL := risk.SnapTick05(math.Max(0.05, ce.Ask-slOff))
 	peSL := risk.SnapTick05(math.Max(0.05, pe.Ask-slOff))
-	groupID := fmt.Sprintf("P2-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
-	cycleID := fmt.Sprintf("CYC-P2-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("P2-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	cycleID := fmt.Sprintf("CYC-P2-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 	groupDebit := round2((ce.Ask + pe.Ask) * float64(qty))
 
 	return []models.OrderIntent{

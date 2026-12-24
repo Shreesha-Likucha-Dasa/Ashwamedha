@@ -460,6 +460,14 @@ func (s *Store) HasOrderTag(tag string) (bool, error) {
 	return n > 0, err
 }
 
+func (s *Store) HasRejectedOrderTag(tag string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(1) FROM orders WHERE tag = ? AND status = 'REJECTED'`, tag).Scan(&n)
+	return n > 0, err
+}
+
 const orderCols = `id, tag, COALESCE(kite_order_id,''), timestamp, mode, strategy, group_id, exchange, tradingsymbol, transaction_type,
 	order_type, product, quantity, lots, COALESCE(filled_qty,0), COALESCE(modify_count,0), requested_price, fill_price, charges, slippage,
 	status, dry_run, reason, kite_preview, gtt_preview, error`

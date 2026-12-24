@@ -101,7 +101,7 @@ func (s *P5CFG120251) Evaluate(ctx EvalContext) []models.OrderIntent {
 		}
 	}
 
-	groupID := fmt.Sprintf("P5-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	groupID := fmt.Sprintf("P5-%s-%s-%d", ctx.Snapshot.Underlying, clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
 	// When P5CombSLPct > 0 in live mode, attach a broker-side GTT catastrophe trigger preview
 	// WITHOUT setting StopLossPrice (so P5's combined EOD Close SL stays pure and isn't pre-empted per-leg).
 	ceGTT, peGTT := 0.0, 0.0

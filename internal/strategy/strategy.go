@@ -229,6 +229,9 @@ func checkCommonExits(ctx EvalContext, legs []models.PositionLeg) []models.Order
 		}
 
 		stopExit := func() bool {
+			if ctx.Snapshot.Source == "bhavcopy" && !leg.OpenedAt.IsZero() && clock.TradingDateIST(leg.OpenedAt) == clock.TradingDateIST(ctx.Now) {
+				return false
+			}
 			if ctx.SuppressLegSL || leg.StopLossPrice <= 0 {
 				return false
 			}
@@ -462,7 +465,7 @@ func BuildPhoenixRecoveryIntents(cycle models.PhoenixCycle, snap *models.MarketS
 	}
 	step := snapStep(snap)
 	atm := snapATM(snap)
-	groupID := fmt.Sprintf("%sR%d-%s-%d", cycle.Strategy, roundNum, clock.TradingDateIST(snap.Timestamp), snap.StepIndex)
+	groupID := fmt.Sprintf("%sR%d-%s-%s-%d", cycle.Strategy, roundNum, snap.Underlying, clock.TradingDateIST(snap.Timestamp), snap.StepIndex)
 
 	// P3 / P4: Single-leg OTM+1 Short CE recovery (sorted strike index matching single_leg_v3_1.py).
 	if cycle.Strategy == models.StrategyP3 || cycle.Strategy == models.StrategyP4 {
