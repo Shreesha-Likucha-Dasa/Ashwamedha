@@ -117,6 +117,22 @@ export function App() {
     }
   };
 
+  const handleCheckNow = async () => {
+    try {
+      const res = await apiFetch<{ ok: boolean; error?: string; state: DashboardState }>('/api/live/check', {
+        method: 'POST',
+      });
+      setState(res.state);
+      if (res.ok) {
+        pushToast('success', 'On-demand live check completed.');
+      } else {
+        pushToast('warn', res.error || 'Check skipped or session expired.');
+      }
+    } catch (e) {
+      pushToast('error', e instanceof Error ? e.message : 'Check failed');
+    }
+  };
+
   const handleTripKill = async () => {
     try {
       await apiFetch('/api/kill-switch/trip', {
@@ -202,6 +218,7 @@ export function App() {
             onSwitchUnderlying={handleSwitchUnderlying}
             onUpdateControl={handleUpdateControl}
             onRunScan={handleRunScan}
+            onCheckNow={handleCheckNow}
             onTripKillSwitch={handleTripKill}
             onResetKillSwitch={handleResetKill}
             onClearMode={handleClearMode}

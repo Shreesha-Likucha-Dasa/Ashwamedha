@@ -57,6 +57,9 @@ func CheckDelivery(now time.Time, isStock bool, side string, expiry string, cfg 
 	if td < 0 {
 		return DeliveryVerdict{AllowEntry: false, ForceExit: true, TradingDTE: td, EDayLabel: "EXPIRED", Reason: "Contract expired"}
 	}
+	if !cfg.DeliveryCutoffsEnabled {
+		return DeliveryVerdict{AllowEntry: true, ForceExit: false, TradingDTE: td, EDayLabel: label, Reason: "Delivery cutoffs disabled (Pure Parity Mode)"}
+	}
 
 	mins := clock.MinutesOfDayIST(now)
 	exitMins := 15*60 + 15 // 15:15 IST mandatory cutoff
@@ -88,7 +91,7 @@ func CheckDelivery(now time.Time, isStock bool, side string, expiry string, cfg 
 	}
 
 	longCutoff := cfg.StockLongExitEDay
-	if longCutoff <= 0 {
+	if longCutoff < 0 {
 		longCutoff = 4
 	}
 	shortCutoff := cfg.StockShortExitEDay
@@ -135,23 +138,12 @@ func CheckDelivery(now time.Time, isStock bool, side string, expiry string, cfg 
 	}
 }
 
-// InEntryDTEWindow enforces tightened v2.3 TradingDTE entry windows for P1/P3/P4:
-//   - Stocks (IsStock==true): P1/P4 require 4 <= TD <= 7; P3 (long) requires 5 <= TD <= 7.
-//   - Weekly Index (NIFTY): P1/P3/P4 require 3 <= TD <= 6.
-//   - Monthly Index (BANKNIFTY): P1/P3/P4 require 3 <= TD <= 7.
+// InEntryDTEWindow enforces entry TradingDTE windows for P1/P3/P4:
+//   - P1 (dte7_atm_pt40), P3 (ce_long_7d_sl40_phx4), P4 (ce_short_7d_sl40_phx4):
+//     exact 7 trading days before expiry (matching Straddle Lab all_dates[end_i - 8]).
 func InEntryDTEWindow(strat models.StrategyID, isStock bool, tradingDTE int, underlying string) bool {
-	if strat != models.StrategyP1 && strat != models.StrategyP3 && strat != models.StrategyP4 {
-		return true
+	if strat == models.StrategyP1 || strat == models.StrategyP3 || strat == models.StrategyP4 {
+		return tradingDTE == 7
 	}
-	if isStock {
-		if strat == models.StrategyP3 {
-			return tradingDTE >= 5 && tradingDTE <= 7
-		}
-		return tradingDTE >= 4 && tradingDTE <= 7
-	}
-	if underlying == "NIFTY" {
-		return tradingDTE >= 3 && tradingDTE <= 6
-	}
-	// Monthly index (BANKNIFTY)
-	return tradingDTE >= 3 && tradingDTE <= 7
+	return true
 }

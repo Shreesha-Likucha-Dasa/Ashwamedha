@@ -278,6 +278,8 @@ export interface Settings {
   scanner_interval_min: number;
   enabled_strategies: Record<string, boolean>;
   max_concurrent_baskets: number;
+  phoenix_reserve_pct: number;
+  bhavcopy_dir: string;
   min_scanner_score: number;
   max_spread_pct_index: number;
   max_spread_pct_stock: number;
@@ -286,6 +288,10 @@ export interface Settings {
   max_ltp_dev_pct: number;
   entry_timeout_sec: number;
   live_poll_interval_sec: number;
+  live_cadence_mode: 'scheduled' | 'continuous';
+  scheduled_checkpoints_ist: string[];
+  eod_decision_hhmm: string;
+  eval_sl_eod_only: boolean;
   use_market_order_liquid_exit: boolean;
   index_min_dte_exit: number;
   stock_long_exit_e_day: number;
@@ -328,6 +334,7 @@ export interface Settings {
   claude_model: string;
   fno_ban_list: string[];
   margin_capital_inr: number;
+  compound_profits_for_margin: boolean;
   reentry_cooldown_min: number;
   max_entries_per_day: number;
   replay_auto_unlock_next_day: boolean;
@@ -355,7 +362,13 @@ export interface DashboardState {
   phoenix_cycles: PhoenixCycle[];
   exit_pending_manual_count: number;
   session_expired_alert?: string;
+  live_paused_expired?: boolean;
+  next_checkpoint_ist?: string;
+  last_checkpoint_ist?: string;
   universe_sources?: Record<string, string>;
+  bhavcopy_dir_detected?: string;
+  bhavcopy_available?: boolean;
+  replay_source?: 'bhavcopy' | 'candles';
   product: ProductType;
   expiry_mode: 'auto_roll' | 'nearest' | 'next';
   mtm: number;

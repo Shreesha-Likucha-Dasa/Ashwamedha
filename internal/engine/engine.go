@@ -98,10 +98,14 @@ type Engine struct {
 	stopLoopCh     chan struct{}
 	loopDoneCh     chan struct{}
 
-	lastReconcileMsg string
-	accessURL        string
-	lanURL           string
-	tsMode           string
+	lastReconcileMsg  string
+	liveAuthPaused    bool
+	liveAuthPausedMod time.Time
+	lastCheckpointKey string
+	lastCheckpointIST string
+	accessURL         string
+	lanURL            string
+	tsMode            string
 
 	subMu sync.Mutex
 	subs  map[chan []byte]struct{}
@@ -285,6 +289,71 @@ func (e *Engine) ReconcileMorningPositions(ctx context.Context) string {
 	return e.lastReconcileMsg
 }
 
+func (e *Engine) pauseLiveAuthLocked(err error) {
+	if e.liveAuthPaused {
+		return
+	}
+	var mod time.Time
+	if info, serr := os.Stat(e.paths.KiteConfig); serr == nil {
+		mod = info.ModTime()
+	}
+	e.liveAuthPaused = true
+	e.liveAuthPausedMod = mod
+	msg := fmt.Sprintf("Kite session expired — live polling paused. Click Kite Login in the header (or run KITE_CONFIG=%s kite auth login) to resume.", e.paths.KiteConfig)
+	e.kiteClient.MarkSessionExpired(msg)
+	e.emitEventLocked("WARN", "KITE", msg, err.Error())
+}
+
+// checkAutoResumeLiveAuthLocked inspects ONLY local kite_config.json ModTime (zero CLI/network calls).
+// Auto-resumes the instant a fresh login updates kite_config.json or Doctor clears SessionExpiredAlert.
+func (e *Engine) checkAutoResumeLiveAuthLocked() bool {
+	if !e.liveAuthPaused {
+		return true
+	}
+	if e.kiteClient.SessionExpiredAlert() == "" {
+		e.liveAuthPaused = false
+		e.liveAuthPausedMod = time.Time{}
+		e.emitEventLocked("INFO", "KITE", "Kite session verified — live polling resumed automatically.", "")
+		return true
+	}
+	if info, err := os.Stat(e.paths.KiteConfig); err == nil {
+		if e.liveAuthPausedMod.IsZero() || info.ModTime().After(e.liveAuthPausedMod) {
+			e.kiteClient.ClearSessionExpired()
+			e.liveAuthPaused = false
+			e.liveAuthPausedMod = time.Time{}
+			e.emitEventLocked("INFO", "KITE", "Fresh kite_config.json detected — live polling resumed automatically.", "")
+			return true
+		}
+	}
+	return false
+}
+
+// CheckNow runs one on-demand live checkpoint without enabling continuous polling.
+func (e *Engine) CheckNow(ctx context.Context) error {
+	e.mu.Lock()
+	if e.mode == models.ModeLiveDry && !e.checkAutoResumeLiveAuthLocked() {
+		e.mu.Unlock()
+		return fmt.Errorf("Kite session expired — refresh token in header to resume")
+	}
+	e.mu.Unlock()
+	_, err := e.Step(ctx)
+	e.mu.Lock()
+	if err == nil && e.mode == models.ModeLiveDry && e.liveAuthPaused {
+		e.mu.Unlock()
+		e.broadcastState()
+		return fmt.Errorf("Kite session expired — live polling paused; click Kite Login to resume")
+	}
+	if err == nil {
+		e.lastCheckpointIST = clock.FormatIST(e.activeClk.Now()) + " (manual)"
+	}
+	e.mu.Unlock()
+	if err == nil {
+		e.reconcileBrokerGTTs(ctx)
+	}
+	e.broadcastState()
+	return err
+}
+
 func (e *Engine) StartLiveDry() {
 	e.StopLoop()
 	cfg := e.cfgMgr.Get()
@@ -296,7 +365,11 @@ func (e *Engine) StartLiveDry() {
 	e.scenario = ""
 	e.paused = false
 	e.running = true
-	e.emitEventLocked("INFO", "ENGINE", fmt.Sprintf("Active room: Live Dry-Run (poll %ds, real Zerodha quotes, zero real orders).", max(3, cfg.LivePollIntervalSec)), "")
+	if cfg.LiveCadenceMode == "scheduled" {
+		e.emitEventLocked("INFO", "ENGINE", fmt.Sprintf("Active room: Live Dry-Run (scheduled IST checkpoints %s, EOD SL %v @ %s IST, zero real orders).", strings.Join(cfg.ScheduledCheckpointsIST, ", "), cfg.EvalSLEODOnly, cfg.EODDecisionHHMM), "")
+	} else {
+		e.emitEventLocked("INFO", "ENGINE", fmt.Sprintf("Active room: Live Dry-Run (continuous poll %ds, real Zerodha quotes, zero real orders).", max(3, cfg.LivePollIntervalSec)), "")
+	}
 	e.startLoopLocked(poll)
 	e.mu.Unlock()
 	e.broadcastState()
@@ -307,6 +380,10 @@ func (e *Engine) StartReplay(ctx context.Context, fromDate, toDate string, speed
 }
 
 func (e *Engine) StartReplayWithScope(ctx context.Context, fromDate, toDate string, speed int, aiMode models.AIMode, candles []models.Candle, resetKillSwitch bool, replayScope string, symbols []string) error {
+	return e.StartReplayWithSource(ctx, fromDate, toDate, speed, aiMode, candles, resetKillSwitch, replayScope, symbols, "")
+}
+
+func (e *Engine) StartReplayWithSource(ctx context.Context, fromDate, toDate string, speed int, aiMode models.AIMode, candles []models.Candle, resetKillSwitch bool, replayScope string, symbols []string, replaySource string) error {
 	e.StopLoop()
 	cfg := e.cfgMgr.Get()
 	if fromDate == "" {
@@ -327,6 +404,45 @@ func (e *Engine) StartReplayWithScope(ctx context.Context, fromDate, toDate stri
 	label := fromDate
 	if toDate != fromDate {
 		label = fmt.Sprintf("%s → %s", fromDate, toDate)
+	}
+
+	srcMode := strings.ToLower(strings.TrimSpace(replaySource))
+	bhavDir := feed.DetectBhavcopyDir(cfg.BhavcopyDir)
+	if srcMode == "bhavcopy" && len(candles) == 0 && bhavDir != "" {
+		syms := symbols
+		if scope == "single" {
+			syms = []string{cfg.Underlying}
+		} else if len(syms) == 0 {
+			syms = []string{"NIFTY", "BANKNIFTY", "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN", "LT", "BHARTIARTL"}
+		}
+		ds, err := feed.LoadBhavcopyDirRange(bhavDir, syms, fromDate, toDate)
+		if err != nil {
+			return fmt.Errorf("load bhavcopy from %s: %w", bhavDir, err)
+		}
+		if len(ds.Dates) == 0 {
+			return fmt.Errorf("no Bhavcopy files found for %s → %s in %s", fromDate, toDate, bhavDir)
+		}
+		sliced := ds
+		e.prepareVirtualSession(models.ModeReplay, aiMode, "", speed, resetKillSwitch)
+		var f feed.MarketFeed
+		if scope == "single" {
+			rf := feed.NewBhavcopyReplayFeed(e.virtualClk, sliced, syms[0])
+			rf.Reset()
+			f = rf
+		} else {
+			uf := feed.NewUniverseBhavcopyReplayFeed(e.virtualClk, sliced, cfg.Underlying, syms)
+			uf.Reset()
+			f = uf
+		}
+		e.mu.Lock()
+		e.activeFeed = f
+		e.running = true
+		e.paused = false
+		e.emitEventLocked("INFO", "ENGINE", fmt.Sprintf("Started Real NSE Bhavcopy Replay %s (%d trading days, %d symbols, daily OHLC + GTT SL, AI=%s, speed=%s).", label, len(sliced.Dates), len(syms), aiMode, speedLabel(speed)), bhavDir)
+		e.startLoopLocked(replayInterval(speed))
+		e.mu.Unlock()
+		e.broadcastState()
+		return nil
 	}
 
 	if scope == "universe" && len(candles) == 0 {
@@ -936,13 +1052,21 @@ func (e *Engine) startLoopLocked(defaultInterval time.Duration) {
 			mode := e.mode
 			paused := e.paused
 			speed := e.replaySpeed
-			pollSec := e.cfgMgr.Get().LivePollIntervalSec
+			cfg := e.cfgMgr.Get()
+			authPaused := e.liveAuthPaused
+			lastCPKey := e.lastCheckpointKey
 			e.mu.RUnlock()
 
 			wait := defaultInterval
-			if mode == models.ModeLiveDry && pollSec >= 3 {
-				wait = time.Duration(pollSec) * time.Second
-			} else if mode != models.ModeLiveDry {
+			if mode == models.ModeLiveDry {
+				if authPaused {
+					wait = 15 * time.Second
+				} else if cfg.LiveCadenceMode == "scheduled" {
+					wait = 20 * time.Second
+				} else if cfg.LivePollIntervalSec >= 3 {
+					wait = time.Duration(cfg.LivePollIntervalSec) * time.Second
+				}
+			} else {
 				wait = replayInterval(speed)
 			}
 			select {
@@ -953,12 +1077,39 @@ func (e *Engine) startLoopLocked(defaultInterval time.Duration) {
 			if paused {
 				continue
 			}
+			if mode == models.ModeLiveDry {
+				// Auto-resume ONLY from local kite_config.json ModTime (zero CLI/network calls while paused).
+				e.mu.Lock()
+				resumed := e.checkAutoResumeLiveAuthLocked()
+				e.mu.Unlock()
+				if !resumed {
+					continue
+				}
+				if cfg.LiveCadenceMode == "scheduled" {
+					now := e.realClk.Now()
+					key, label, due := DueCheckpointKey(now, cfg.ScheduledCheckpointsIST, lastCPKey)
+					if !due {
+						continue
+					}
+					e.mu.Lock()
+					e.lastCheckpointKey = key
+					e.lastCheckpointIST = fmt.Sprintf("%s %s IST", clock.TradingDateIST(now), label)
+					e.mu.Unlock()
+				}
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			if mode == models.ModeLiveDry && e.kiteClient.BinaryExists() {
+				e.reconcileBrokerGTTs(ctx)
+			}
 			more, err := e.Step(ctx)
 			cancel()
 			if err != nil {
 				e.mu.Lock()
-				e.emitEventLocked("WARN", "ENGINE", err.Error(), "")
+				if mode == models.ModeLiveDry && kite.IsTokenAuthError(err) {
+					e.pauseLiveAuthLocked(err)
+				} else if !e.liveAuthPaused {
+					e.emitEventLocked("WARN", "ENGINE", err.Error(), "")
+				}
 				e.mu.Unlock()
 			}
 			e.broadcastState()
@@ -1094,7 +1245,7 @@ func (e *Engine) snapshotForSymbol(ctx context.Context, underlying string, activ
 		}
 	}
 
-	exp, dte := feed.NextExpiryForUnderlying(now, info.Symbol, cfg.ExpiryMode, product, cfg.NRMLMinDTEExit)
+	exp, dte := feed.NextExpiryForStrategy(now, info.Symbol, cfg.ExpiryMode, product, cfg.NRMLMinDTEExit, cfg.UseMonthlyExpiryForP1P4)
 	step := info.DefaultStrikeStep
 	chain := feed.BuildOptionChain(now, info.Symbol, spot, vix, exp, dte, cfg.SlippagePts)
 	// Reuse already-fetched Stage-2 quotes + 5-level depth and any LiveDryFeed batched quotes with 0 extra API calls!
@@ -1128,22 +1279,36 @@ func (e *Engine) snapshotForSymbol(ctx context.Context, underlying string, activ
 }
 
 func (e *Engine) Step(ctx context.Context) (bool, error) {
-	e.mu.RLock()
+	e.mu.Lock()
 	f := e.activeFeed
-	e.mu.RUnlock()
+	mode := e.mode
+	if mode == models.ModeLiveDry && !e.checkAutoResumeLiveAuthLocked() {
+		e.mu.Unlock()
+		return true, nil
+	}
+	e.mu.Unlock()
 	if f == nil {
 		return false, nil
 	}
 
 	snap, hasMore, err := f.Next(ctx)
-	if err != nil || !hasMore || snap == nil {
+	if err != nil {
+		if mode == models.ModeLiveDry && kite.IsTokenAuthError(err) {
+			e.mu.Lock()
+			e.pauseLiveAuthLocked(err)
+			e.mu.Unlock()
+			return true, nil
+		}
+		return hasMore, err
+	}
+	if !hasMore || snap == nil {
 		return hasMore, err
 	}
 
 	cfg := e.cfgMgr.Get()
 	e.mu.Lock()
 	sess := e.sessLocked()
-	mode := e.mode
+	mode = e.mode
 	sess.lastSnapshot = snap
 	now := e.activeClk.Now()
 	sess.riskGuard.ResetDailyCounters(now)
@@ -1272,6 +1437,13 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 			groupDebits[leg.GroupID] += leg.EntryPrice * float64(leg.Quantity)
 		}
 	}
+	var pendingGTTMods []models.PositionLeg
+	groupOpenCounts := make(map[string]int, len(sess.openLegs))
+	for _, ol := range sess.openLegs {
+		if ol.Status == "OPEN" {
+			groupOpenCounts[ol.GroupID]++
+		}
+	}
 	for i := range sess.openLegs {
 		leg := &sess.openLegs[i]
 		grpReal := round2(sess.groupRealizedPnL[leg.GroupID])
@@ -1296,6 +1468,22 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 			if totalPnL >= initDebit*0.45 && !leg.MFEActivated {
 				leg.MFEActivated = true
 				e.emitEventLocked("INFO", "ENGINE", fmt.Sprintf("[%s] P2 MFE Profit-Floor Lock armed (+45%% peak hit) — locking +2%% floor on %s.", mode, leg.GroupID), "")
+			}
+			// Dynamic surviving-leg GTT SL update (matches backtester_v3.py lines 1022-1033).
+			if leg.MFEActivated && leg.Status == "OPEN" && groupOpenCounts[leg.GroupID] == 1 && leg.Quantity > 0 {
+				entryBasePts := initDebit / float64(leg.Quantity)
+				otherLegExitPts := (entryBasePts - leg.EntryPrice) + (grpReal / float64(leg.Quantity))
+				lockPrice := strategy.ComputeP2MFELockPrice(entryBasePts, otherLegExitPts)
+				if lockPrice > leg.StopLossPrice {
+					leg.StopLossPrice = lockPrice
+					leg.GTTTriggerPrice = lockPrice
+					if leg.Product == models.ProductNRML {
+						lim := kite.GTTLimitPrice("SELL", lockPrice)
+						leg.GTTPreview = fmt.Sprintf("dry-run GTT modify preview: trigger @ ₹%.2f (limit ₹%.2f) for %s (%s)", lockPrice, lim, leg.Tradingsymbol, leg.Product)
+						pendingGTTMods = append(pendingGTTMods, *leg)
+					}
+					e.emitEventLocked("INFO", "ENGINE", fmt.Sprintf("[%s] P2 MFE Lock raised %s SL to ₹%.2f (next-bar standing GTT floor).", mode, leg.Tradingsymbol, lockPrice), "")
+				}
 			}
 		}
 		_ = e.store.UpsertPosition(*leg)
@@ -1347,6 +1535,29 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 	}
 	aiMode := e.aiMode
 	e.mu.Unlock()
+
+	if mode == models.ModeLiveDry && e.kiteClient.BinaryExists() && len(pendingGTTMods) > 0 {
+		for _, ml := range pendingGTTMods {
+			if ml.GTTTriggerID == "" {
+				continue
+			}
+			exitSide := "BUY"
+			if ml.Side == "BUY" {
+				exitSide = "SELL"
+			}
+			if gp, err := e.kiteClient.ModifyGTTPreview(ctx, ml.GTTTriggerID, ml.Exchange, ml.Tradingsymbol, exitSide, string(ml.Product), ml.Quantity, ml.GTTTriggerPrice, ml.CurrentPrice); err == nil {
+				e.mu.Lock()
+				for i := range sess.openLegs {
+					if sess.openLegs[i].ID == ml.ID {
+						sess.openLegs[i].GTTPreview = gp
+						_ = e.store.UpsertPosition(sess.openLegs[i])
+						break
+					}
+				}
+				e.mu.Unlock()
+			}
+		}
+	}
 
 	if needAI {
 		dec := e.aiSup.Classify(ctx, snap, cfg, aiMode, now)
@@ -1484,9 +1695,11 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 			continue
 		}
 		grpSnap := e.snapshotForSymbol(ctx, k.und, snap, now, product, cfg, mode)
+		suppressLegSL := ShouldSuppressLegSL(now, cfg, mode, product)
 		exitCtx := strategy.EvalContext{
 			Now: now, Snapshot: grpSnap, Settings: cfg, Product: product,
 			OpenLegs: groupedLegs[k], AllowNewEntries: false, RiskMultiplier: 0, SessionMTM: mtm,
+			SuppressLegSL: suppressLegSL,
 		}
 		for _, in := range openStrat.Evaluate(exitCtx) {
 			if in.IsExit {
@@ -1766,7 +1979,7 @@ func (e *Engine) filterAndBudgetEntries(ctx context.Context, sess *modeSession, 
 	}
 
 	e.mu.RLock()
-	avail := e.availableFundsLocked(sess, cfg)
+	avail := e.availableFreshEntryFundsLocked(sess, cfg)
 	e.mu.RUnlock()
 
 	// 1b. Single-Trade Debit Cap (max_single_debit_pct, default 20% of CurrentEquityINR / MarginCapitalINR).
@@ -1778,7 +1991,7 @@ func (e *Engine) filterAndBudgetEntries(ctx context.Context, sess *modeSession, 
 			}
 		}
 		e.mu.RLock()
-		equityINR := cfg.MarginCapitalINR + sess.realizedPnL + sess.unrealizedPnL
+		equityINR := effectiveEquityBase(cfg, sess.realizedPnL, sess.unrealizedPnL)
 		e.mu.RUnlock()
 		if equityINR <= 0 {
 			equityINR = cfg.MarginCapitalINR
@@ -2090,9 +2303,177 @@ func (e *Engine) marginUsedLocked(sess *modeSession) float64 {
 	return round2(total)
 }
 
+// effectiveEquityBase enforces non-compounded withdrawal-safe margin capping by default:
+// positive realized/unrealized profits never inflate deployable margin above margin_capital_inr,
+// while drawdowns still reduce available margin safely.
+func effectiveEquityBase(cfg models.Settings, realized, unrealized float64) float64 {
+	total := cfg.MarginCapitalINR + realized + unrealized
+	if !cfg.CompoundProfitsForMargin && total > cfg.MarginCapitalINR {
+		return cfg.MarginCapitalINR
+	}
+	return total
+}
+
 func (e *Engine) availableFundsLocked(sess *modeSession, cfg models.Settings) float64 {
-	equity := cfg.MarginCapitalINR + sess.realizedPnL + sess.unrealizedPnL
+	equity := effectiveEquityBase(cfg, sess.realizedPnL, sess.unrealizedPnL)
 	return round2(math.Max(0, equity-e.marginUsedLocked(sess)))
+}
+
+// availableFreshEntryFundsLocked holds back phoenix_reserve_pct of equity strictly for
+// Phoenix recovery rounds and MTM cushions so Round-0 entries never starve active recoveries.
+func (e *Engine) availableFreshEntryFundsLocked(sess *modeSession, cfg models.Settings) float64 {
+	equity := effectiveEquityBase(cfg, sess.realizedPnL, sess.unrealizedPnL)
+	reservePct := cfg.PhoenixReservePct
+	if reservePct < 0 || reservePct > 60 {
+		reservePct = 0
+	}
+	freshCap := equity * (1.0 - reservePct/100.0)
+	return round2(math.Max(0, freshCap-e.marginUsedLocked(sess)))
+}
+
+// reconcileBrokerGTTs runs at scheduled checkpoints (09:25 / 12:30 / 15:05 IST) and manual Check Now
+// whenever ModeLiveDry has open NRML legs (at most 1 ListOrders + 1 ListGTTs call; 0 calls when flat):
+//   - Case A: Broker exit order COMPLETE -> sync AveragePrice fill into SQLite as GTT_SL_FILLED.
+//   - Case B: Triggered GTT with unfilled/partial OPEN exit order -> chase existing order_id (no duplicate PlaceOrder).
+//   - Case C: GTT rejected/disabled/cancelled while leg still OPEN -> WARN + re-arm standing GTT.
+func (e *Engine) reconcileBrokerGTTs(ctx context.Context) {
+	e.mu.RLock()
+	mode := e.mode
+	sess := e.sessLocked()
+	var nrmlOpen []models.PositionLeg
+	for _, l := range sess.openLegs {
+		if l.Status == "OPEN" && l.Product == models.ProductNRML {
+			nrmlOpen = append(nrmlOpen, l)
+		}
+	}
+	snap := sess.lastSnapshot
+	isVirt := e.activeClk.IsVirtual()
+	now := e.activeClk.Now()
+	runSeq := e.runSeq
+	e.mu.RUnlock()
+
+	if mode != models.ModeLiveDry || !e.kiteClient.BinaryExists() || len(nrmlOpen) == 0 {
+		return
+	}
+	cfg := e.cfgMgr.Get()
+	orders, oerr := e.kiteClient.ListOrders(ctx)
+	if oerr != nil {
+		e.mu.Lock()
+		if kite.IsTokenAuthError(oerr) {
+			e.pauseLiveAuthLocked(oerr)
+		} else {
+			e.emitEventLocked("WARN", "KITE", fmt.Sprintf("[%s] GTT reconcile skipped (orders list error): %s", mode, oerr.Error()), "")
+		}
+		e.mu.Unlock()
+		return
+	}
+	gtts, gerr := e.kiteClient.ListGTTs(ctx)
+	if gerr != nil {
+		e.mu.Lock()
+		if kite.IsTokenAuthError(gerr) {
+			e.pauseLiveAuthLocked(gerr)
+		} else {
+			e.emitEventLocked("WARN", "KITE", fmt.Sprintf("[%s] GTT reconcile skipped (gtt list error): %s", mode, gerr.Error()), "")
+		}
+		e.mu.Unlock()
+		return
+	}
+
+	gttByID := make(map[string]kite.GTTListEntry, len(gtts))
+	gttBySym := make(map[string]kite.GTTListEntry, len(gtts))
+	for _, g := range gtts {
+		if g.ID != "" {
+			gttByID[g.ID] = g
+		}
+		if g.Tradingsymbol != "" {
+			gttBySym[strings.ToUpper(g.Tradingsymbol)] = g
+		}
+	}
+
+	for _, leg := range nrmlOpen {
+		exitSide := "BUY"
+		if leg.Side == "BUY" {
+			exitSide = "SELL"
+		}
+		// Match linked GTT by ID first, then by tradingsymbol.
+		gEntry, hasGTT := gttByID[leg.GTTTriggerID]
+		if !hasGTT {
+			gEntry, hasGTT = gttBySym[strings.ToUpper(leg.Tradingsymbol)]
+		}
+
+		// Find matching broker exit order (by triggered order_id or tradingsymbol + exitSide).
+		var matchedOrd *kite.OrderStatusResult
+		for i := range orders {
+			ord := &orders[i]
+			if gEntry.TriggerOrderID != "" && ord.OrderID == gEntry.TriggerOrderID {
+				matchedOrd = ord
+				break
+			}
+			if strings.EqualFold(ord.Tradingsymbol, leg.Tradingsymbol) &&
+				strings.EqualFold(ord.TransactionType, exitSide) {
+				matchedOrd = ord
+				break
+			}
+		}
+
+		// Case A: Broker exit order already COMPLETE -> sync AveragePrice fill into SQLite.
+		if matchedOrd != nil && strings.EqualFold(matchedOrd.Status, "COMPLETE") {
+			fillPx := matchedOrd.AveragePrice
+			if fillPx <= 0 {
+				fillPx = leg.CurrentPrice
+			}
+			fillPx = risk.SnapTick05(fillPx)
+			intent := models.OrderIntent{
+				Tag: kite.SanitizeTag("GS" + leg.Tradingsymbol), Strategy: leg.Strategy, GroupID: leg.GroupID,
+				Underlying: leg.Underlying, CycleID: leg.CycleID, PhoenixRound: leg.PhoenixRound,
+				Exchange: leg.Exchange, Tradingsymbol: leg.Tradingsymbol, Strike: leg.Strike,
+				OptionType: leg.OptionType, Expiry: leg.Expiry, TransactionType: exitSide,
+				OrderType: "LIMIT", Product: leg.Product, Quantity: leg.Quantity, Lots: leg.Lots,
+				LimitPrice: fillPx, Reason: "GTT_SL_FILLED", IsExit: true,
+			}
+			e.finalizeFilledOrder(ctx, now, mode, isVirt, runSeq, cfg, intent, fillPx, matchedOrd.OrderID, "gtt-complete-sync", "", 0, e.kiteClient.EffectiveDryRun())
+			continue
+		}
+
+		// Case B: Unfilled / partial OPEN / TRIGGER PENDING exit order (gap-through) -> chase existing order_id.
+		if matchedOrd != nil {
+			up := strings.ToUpper(matchedOrd.Status)
+			if up == "OPEN" || up == "TRIGGER PENDING" || up == "PARTIAL" || strings.Contains(up, "OPEN") {
+				e.chaseExistingExitOrder(ctx, snap, cfg, leg, matchedOrd.OrderID, "GTT_GAP_CHASE")
+				continue
+			}
+		}
+
+		// Case C: GTT rejected / disabled / cancelled while local leg still OPEN -> WARN + re-arm standing GTT.
+		if hasGTT && leg.StopLossPrice > 0 {
+			switch gEntry.Status {
+			case "rejected", "disabled", "cancelled":
+				e.mu.Lock()
+				e.emitEventLocked("WARN", "KITE", fmt.Sprintf("[%s] GTT protection missing for %s (status=%s) — re-arming @ ₹%.2f", mode, leg.Tradingsymbol, gEntry.Status, leg.StopLossPrice), "")
+				e.mu.Unlock()
+				reIntent := models.OrderIntent{
+					Exchange: leg.Exchange, Tradingsymbol: leg.Tradingsymbol,
+					TransactionType: leg.Side, Quantity: leg.Quantity, Product: leg.Product,
+				}
+				if gp, err := e.kiteClient.PlaceGTTPreview(ctx, reIntent, leg.StopLossPrice, leg.CurrentPrice); err == nil {
+					newID := kite.ParseGTTTriggerID(gp)
+					e.mu.Lock()
+					for i := range sess.openLegs {
+						if sess.openLegs[i].ID == leg.ID {
+							sess.openLegs[i].GTTTriggerPrice = leg.StopLossPrice
+							if newID != "" {
+								sess.openLegs[i].GTTTriggerID = newID
+							}
+							sess.openLegs[i].GTTPreview = gp
+							_ = e.store.UpsertPosition(sess.openLegs[i])
+							break
+						}
+					}
+					e.mu.Unlock()
+				}
+			}
+		}
+	}
 }
 
 func (e *Engine) squareOffLegs(ctx context.Context, snap *models.MarketSnapshot, legs []models.PositionLeg, reason string) {
@@ -2235,7 +2616,12 @@ func (e *Engine) executeIntent(ctx context.Context, snap *models.MarketSnapshot,
 		kitePreview = fmt.Sprintf("dry-run preview: kite --json orders place --exchange %s --tradingsymbol %s --transaction-type %s --order-type %s --quantity %d --product %s --price %.2f --dry-run",
 			intent.Exchange, intent.Tradingsymbol, intent.TransactionType, intent.OrderType, intent.Quantity, intent.Product, fillPrice)
 		if intent.Product == models.ProductNRML && intent.GTTTriggerPrice > 0 {
-			gttPreview = fmt.Sprintf("dry-run GTT preview: trigger @ ₹%.2f for %s (%s)", intent.GTTTriggerPrice, intent.Tradingsymbol, intent.Product)
+			exitSide := "BUY"
+			if intent.TransactionType == "BUY" {
+				exitSide = "SELL"
+			}
+			lim := kite.GTTLimitPrice(exitSide, intent.GTTTriggerPrice)
+			gttPreview = fmt.Sprintf("dry-run GTT preview: trigger @ ₹%.2f (limit ₹%.2f) for %s (%s)", intent.GTTTriggerPrice, lim, intent.Tradingsymbol, intent.Product)
 		}
 	}
 
@@ -2362,6 +2748,7 @@ func (e *Engine) finalizeFilledOrder(ctx context.Context, now time.Time, mode mo
 			OptionType: intent.OptionType, Expiry: intent.Expiry, Side: intent.TransactionType,
 			Quantity: intent.Quantity, Lots: intent.Lots, EntryPrice: fillPrice, CurrentPrice: fillPrice,
 			PeakPrice: fillPrice, StopLossPrice: slPrice, GTTTriggerPrice: intent.GTTTriggerPrice,
+			GTTTriggerID: kite.ParseGTTTriggerID(gttPreview),
 			ChargesPaid: ch.Total, GroupNetCredit: intent.GroupNetCredit,
 			GroupInitialDebit: sess.groupInitialDebit[intent.GroupID],
 			GroupRealizedPnL:  sess.groupRealizedPnL[intent.GroupID],
@@ -2401,11 +2788,25 @@ func (e *Engine) finalizeFilledOrder(ctx context.Context, now time.Time, mode mo
 			}
 			sess.groupRealizedPnL[leg.GroupID] = round2(sess.groupRealizedPnL[leg.GroupID] + net)
 			// Immediately propagate closed leg's realized P&L onto surviving open legs of the same basket.
+			// For 2-leg recovery short strangles (PhoenixRound > 0), also apply rec_mtc (move surviving leg SL to cost).
+			var survivors []int
 			for j := range sess.openLegs {
 				if j != i && sess.openLegs[j].GroupID == leg.GroupID && sess.openLegs[j].Status == "OPEN" {
 					sess.openLegs[j].GroupRealizedPnL = sess.groupRealizedPnL[leg.GroupID]
-					_ = e.store.UpsertPosition(sess.openLegs[j])
+					survivors = append(survivors, j)
 				}
+			}
+			if len(survivors) == 1 && leg.PhoenixRound > 0 && leg.Side == "SELL" {
+				sj := survivors[0]
+				if strategy.ApplyRecoveryMoveToCost(&sess.openLegs[sj]) {
+					sl := sess.openLegs[sj].StopLossPrice
+					lim := kite.GTTLimitPrice("BUY", sl)
+					sess.openLegs[sj].GTTPreview = fmt.Sprintf("dry-run GTT modify preview (MTC): trigger @ ₹%.2f (limit ₹%.2f) for %s", sl, lim, sess.openLegs[sj].Tradingsymbol)
+					e.emitEventLocked("INFO", "PHOENIX", fmt.Sprintf("[%s] Phoenix R%d move-to-cost: lowered %s SL to breakeven ₹%.2f.", mode, leg.PhoenixRound, sess.openLegs[sj].Tradingsymbol, sl), "")
+				}
+			}
+			for _, j := range survivors {
+				_ = e.store.UpsertPosition(sess.openLegs[j])
 			}
 			sess.lastExitTime = now
 			_ = e.store.InsertClosedTrade(models.ClosedTrade{
@@ -2679,7 +3080,8 @@ func (e *Engine) State(ctx context.Context, runDoctor bool) models.DashboardStat
 	mtm := round2(sess.realizedPnL + sess.unrealizedPnL)
 	marginUsed := e.marginUsedLocked(sess)
 	equity := round2(cfg.MarginCapitalINR + mtm)
-	avail := round2(math.Max(0, equity-marginUsed))
+	availBase := effectiveEquityBase(cfg, sess.realizedPnL, sess.unrealizedPnL)
+	avail := round2(math.Max(0, availBase-marginUsed))
 	retPct := 0.0
 	if cfg.MarginCapitalINR > 0 {
 		retPct = round2((mtm / cfg.MarginCapitalINR) * 100)
@@ -2701,6 +3103,19 @@ func (e *Engine) State(ctx context.Context, runDoctor bool) models.DashboardStat
 	var universeSources map[string]string
 	if up, ok := e.activeFeed.(feed.UniverseProvider); ok {
 		universeSources = up.LoadedSources()
+	}
+
+	nextCP := ""
+	if mode == models.ModeLiveDry && cfg.LiveCadenceMode == "scheduled" {
+		nextCP = NextCheckpointLabel(now, cfg.ScheduledCheckpointsIST)
+	}
+	livePaused := e.liveAuthPaused
+	lastCP := e.lastCheckpointIST
+
+	bhavDir := feed.DetectBhavcopyDir(cfg.BhavcopyDir)
+	replaySrc := "candles"
+	if e.activeFeed != nil && (strings.Contains(strings.ToLower(e.activeFeed.Name()), "bhavcopy")) {
+		replaySrc = "bhavcopy"
 	}
 
 	return models.DashboardState{
@@ -2725,7 +3140,13 @@ func (e *Engine) State(ctx context.Context, runDoctor bool) models.DashboardStat
 		PhoenixCycles:          cycles,
 		ExitPendingManualCount: exitPendingCount,
 		SessionExpiredAlert:    e.kiteClient.SessionExpiredAlert(),
+		LivePausedExpired:      livePaused,
+		NextCheckpointIST:      nextCP,
+		LastCheckpointIST:      lastCP,
 		UniverseSources:        universeSources,
+		BhavcopyDirDetected:    bhavDir,
+		BhavcopyAvailable:      bhavDir != "",
+		ReplaySource:           replaySrc,
 		Product:                e.product,
 		ExpiryMode:             cfg.ExpiryMode,
 		MTM:                    mtm,

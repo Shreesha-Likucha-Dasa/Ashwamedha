@@ -27,19 +27,23 @@ func (s *P1Short7D) Name() string          { return "Short: 7-DTE ATM + 40% Prof
 func (s *P1Short7D) Evaluate(ctx EvalContext) []models.OrderIntent {
 	myLegs := filterLegs(ctx.OpenLegs, models.StrategyP1)
 	if len(myLegs) > 0 {
+		// Exact Python order of operations: standing GTT SL check BEFORE EOD Close PT / expiry.
+		if slExits := checkCommonExits(ctx, myLegs); len(slExits) > 0 {
+			return slExits
+		}
 		netCredit, _, _, totalPnL, _, _ := groupTotals(myLegs)
 		if netCredit > 0 && totalPnL >= netCredit*0.40 {
 			return exitAll(myLegs, ctx.Snapshot, "COMBINED_PT_40")
 		}
-		return checkCommonExits(ctx, myLegs)
+		return nil
 	}
 
 	if !canEnterCommon(ctx, 20) {
 		return nil
 	}
-	// Tightened v2.3 entry DTE window (stocks 4-7 TD, NIFTY 3-6 TD, BANKNIFTY 3-7 TD).
+	// Exact 7-DTE parity rule (matches Straddle Lab backtester_v3.py `all_dates[end_i - 8]`).
 	td := tradingDTEOf(ctx.Now, ctx.Snapshot)
-	if !ctx.ForceManual && !risk.InEntryDTEWindow(models.StrategyP1, ctx.Snapshot.IsStock, td, ctx.Snapshot.Underlying) {
+	if !ctx.ForceManual && td != 7 {
 		return nil
 	}
 	dv := risk.CheckDelivery(ctx.Now, ctx.Snapshot.IsStock, "SELL", ctx.Snapshot.Expiry, ctx.Settings)

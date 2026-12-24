@@ -135,10 +135,16 @@ func NextExpiryForMode(ts time.Time, expiryMode string, product models.ProductTy
 //   - NIFTY: weekly Tuesday expiries.
 //   - BANKNIFTY and all Stocks: monthly last-Tuesday expiries only.
 func NextExpiryForUnderlying(ts time.Time, underlying, expiryMode string, product models.ProductType, minDTE int) (string, int) {
+	return NextExpiryForStrategy(ts, underlying, expiryMode, product, minDTE, false)
+}
+
+// NextExpiryForStrategy chooses monthly expiry for all symbols (including NIFTY) when forceMonthly is true
+// (matching Straddle Lab's P1-P4 monthly-only calendar), else falls back to weekly NIFTY / monthly stocks+BANKNIFTY.
+func NextExpiryForStrategy(ts time.Time, underlying, expiryMode string, product models.ProductType, minDTE int, forceMonthly bool) (string, int) {
 	ist := ts.In(clock.IST)
 	nowDay := time.Date(ist.Year(), ist.Month(), ist.Day(), 0, 0, 0, 0, clock.IST)
 
-	if IsMonthlyOnlyUnderlying(underlying) {
+	if forceMonthly || IsMonthlyOnlyUnderlying(underlying) {
 		expStr, dte := LastTuesdayExpiry(ts)
 		roll := expiryMode == "next" || (expiryMode == "auto_roll" && product == models.ProductNRML && dte <= minDTE)
 		if !roll {

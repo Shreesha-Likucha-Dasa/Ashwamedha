@@ -90,7 +90,7 @@ func Stage1Sweep(
 		rangePct := (hi - lo) / q.LTP * 100.0
 		// Compression ratio: tighter intraday range -> higher compression score for breakout strategies.
 		compression := math.Max(0, math.Min(1.0, 1.0-(rangePct/3.5)))
-		exp, dte := feed.NextExpiryForUnderlying(now, info.Symbol, cfg.ExpiryMode, product, cfg.NRMLMinDTEExit)
+		exp, dte := feed.NextExpiryForStrategy(now, info.Symbol, cfg.ExpiryMode, product, cfg.NRMLMinDTEExit, cfg.UseMonthlyExpiryForP1P4)
 		td := risk.TradingDaysToExpiry(now, exp)
 
 		cands = append(cands, SpotMetrics{
@@ -242,7 +242,7 @@ func evaluatePair(
 		if !risk.InEntryDTEWindow(models.StrategyP1, isStock, m.TradingDTE, m.Info.Symbol) {
 			return nil
 		}
-		baseScore = 76
+		baseScore = 70
 		if m.Info.Symbol == "NIFTY" {
 			baseScore += 8
 		}
@@ -277,7 +277,7 @@ func evaluatePair(
 		if !risk.InEntryDTEWindow(models.StrategyP3, isStock, m.TradingDTE, m.Info.Symbol) {
 			return nil
 		}
-		baseScore = 65
+		baseScore = 76
 		if m.TrendAlignPct > 0.2 {
 			baseScore += 12
 		}
@@ -291,7 +291,7 @@ func evaluatePair(
 		if !risk.InEntryDTEWindow(models.StrategyP4, isStock, m.TradingDTE, m.Info.Symbol) {
 			return nil
 		}
-		baseScore = 67
+		baseScore = 82
 		if m.TrendAlignPct < -0.1 {
 			baseScore += 12
 		}

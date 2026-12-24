@@ -30,6 +30,14 @@ func NewP2LongPhoenix8() *P2LongPhoenix8 { return &P2LongPhoenix8{} }
 func (s *P2LongPhoenix8) ID() models.StrategyID { return models.StrategyP2 }
 func (s *P2LongPhoenix8) Name() string          { return "Long v3: Phoenix-8 Stock/Index" }
 
+// ComputeP2MFELockPrice replicates backtester_v3.py lines 1023-1033:
+// target_comb = entry_base * 1.02; lock_price = round(max(0.05, target_comb - other_leg_exit), 2).
+// Both entryBase and otherLegExit are per-unit option prices (points, not rupees).
+func ComputeP2MFELockPrice(entryBase, otherLegExit float64) float64 {
+	targetComb := entryBase * 1.02
+	return round2(math.Max(0.05, targetComb-otherLegExit))
+}
+
 func (s *P2LongPhoenix8) Evaluate(ctx EvalContext) []models.OrderIntent {
 	myLegs := filterLegs(ctx.OpenLegs, models.StrategyP2)
 	if len(myLegs) > 0 {
@@ -41,22 +49,36 @@ func (s *P2LongPhoenix8) Evaluate(ctx EvalContext) []models.OrderIntent {
 			if myLegs[0].PhoenixRound >= 2 {
 				pt = 0.40
 			}
+			// Standing GTT SL check first (matches Python order of operations).
+			slExits := checkCommonExits(ctx, myLegs)
+			if len(slExits) > 0 {
+				return slExits
+			}
 			if netCredit > 0 && totalPnL >= netCredit*pt {
 				return exitAll(myLegs, ctx.Snapshot, fmt.Sprintf("PHOENIX_R%d_PT_%d", myLegs[0].PhoenixRound, int(pt*100)))
 			}
-			return checkCommonExits(ctx, myLegs)
+			return nil
 		}
 
-		// Base Long Straddle MFE Profit-Floor Lock (+45% trigger -> +2% net floor)
-		// using ORIGINAL full entry debit and TRUE basket P&L (realized Leg 1 + open Leg 2).
+		// Base Long Straddle: check standing GTT SL FIRST (exact Python order of operations).
+		slExits := checkCommonExits(ctx, myLegs)
+		if len(slExits) > 0 {
+			return slExits
+		}
+
+		// Close-level MFE Profit-Floor Lock fallback (for non-OHLC tick/unit tests where dynamic
+		// next-bar OHLC StopLossPrice updates are not stepped separately).
 		_, entryDebit, _, totalPnL, peakMTM, mfeActive := groupTotals(myLegs)
 		if entryDebit > 0 && (mfeActive || peakMTM >= entryDebit*0.45) {
 			floorMTM := entryDebit * 0.02
 			if len(myLegs) == 1 && totalPnL <= floorMTM {
-				return exitAll(myLegs, ctx.Snapshot, "MFE_LOCK_FLOOR_2PCT")
+				q := ctx.Snapshot.Quotes[myLegs[0].Tradingsymbol]
+				if q.Open == 0 && q.High == 0 && q.Low == 0 {
+					return exitAll(myLegs, ctx.Snapshot, "MFE_LOCK_FLOOR_2PCT")
+				}
 			}
 		}
-		return checkCommonExits(ctx, myLegs)
+		return nil
 	}
 
 	if !canEnterCommon(ctx, 25) {
@@ -66,9 +88,8 @@ func (s *P2LongPhoenix8) Evaluate(ctx EvalContext) []models.OrderIntent {
 	if !dv.AllowEntry {
 		return nil
 	}
-	// Non-7-DTE primary window (> 7 TD) unless user forced MANUAL.
-	td := tradingDTEOf(ctx.Now, ctx.Snapshot)
-	if !ctx.ForceManual && ctx.Snapshot.IsStock && td <= 7 {
+	// Exact entry_day = 1 parity rule: Base Round 0 enters ONLY on the first NSE trading day of the month.
+	if !ctx.ForceManual && !risk.IsFirstTradingDayOfMonth(ctx.Now) {
 		return nil
 	}
 

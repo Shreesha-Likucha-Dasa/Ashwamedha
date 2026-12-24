@@ -25,15 +25,27 @@ const (
 	minQuotePaceWindow = time.Second
 )
 
-// OrderStatusResult captures the parsed response of `kite --json orders get <order_id>`.
+// OrderStatusResult captures the parsed response of `kite --json orders get <order_id>` or `orders list`.
 type OrderStatusResult struct {
-	OrderID       string  `json:"order_id"`
-	Status        string  `json:"status"` // OPEN, COMPLETE, REJECTED, CANCELLED, TRIGGER PENDING
-	FilledQty     int     `json:"filled_quantity"`
-	PendingQty    int     `json:"pending_quantity"`
-	AveragePrice  float64 `json:"average_price"`
-	StatusMessage string  `json:"status_message"`
-	Raw           string  `json:"-"`
+	OrderID         string  `json:"order_id"`
+	Tradingsymbol   string  `json:"tradingsymbol,omitempty"`
+	TransactionType string  `json:"transaction_type,omitempty"`
+	Tag             string  `json:"tag,omitempty"`
+	Status          string  `json:"status"` // OPEN, COMPLETE, REJECTED, CANCELLED, TRIGGER PENDING
+	FilledQty       int     `json:"filled_quantity"`
+	PendingQty      int     `json:"pending_quantity"`
+	AveragePrice    float64 `json:"average_price"`
+	StatusMessage   string  `json:"status_message"`
+	Raw             string  `json:"-"`
+}
+
+// GTTListEntry captures one trigger from `kite --json gtt list`.
+type GTTListEntry struct {
+	ID             string `json:"id"`
+	Status         string `json:"status"` // active, triggered, disabled, rejected, cancelled
+	Tradingsymbol  string `json:"tradingsymbol"`
+	TriggerOrderID string `json:"trigger_order_id,omitempty"`
+	Raw            string `json:"-"`
 }
 
 // Client wraps the official statically linked Zerodha `kite` CLI binary via subprocess.
@@ -162,7 +174,8 @@ func (c *Client) SessionExpiredAlert() string {
 	return reason
 }
 
-func isTokenAuthError(err error) bool {
+// IsTokenAuthError reports whether a Kite CLI error indicates an expired or missing session.
+func IsTokenAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -171,7 +184,13 @@ func isTokenAuthError(err error) bool {
 		strings.Contains(lower, "missingsession") ||
 		strings.Contains(lower, "invalid token") ||
 		strings.Contains(lower, "incorrect `api_key` or `access_token`") ||
-		strings.Contains(lower, "session expired")
+		strings.Contains(lower, "session expired; run `kite auth login`") ||
+		strings.Contains(lower, "session expired") ||
+		strings.Contains(lower, "not logged in")
+}
+
+func isTokenAuthError(err error) bool {
+	return IsTokenAuthError(err)
 }
 
 // BuildPlaceOrderArgs constructs the exact `kite orders place` invocation.
@@ -209,7 +228,20 @@ func (c *Client) BuildPlaceOrderArgs(intent models.OrderIntent) []string {
 	return args
 }
 
-// BuildGTTPlaceArgs builds the `kite gtt place` invocation for NRML server-side protection previews.
+// GTTLimitPrice computes a marketable limit buffer around triggerPrice snapped to NSE's 0.05 tick:
+//   - BUY exit (covering a short leg SL): trigger * 1.015
+//   - SELL exit (closing a long leg SL):  trigger * 0.985
+func GTTLimitPrice(exitSide string, triggerPrice float64) float64 {
+	buf := 0.985
+	if strings.EqualFold(exitSide, "BUY") {
+		buf = 1.015
+	}
+	v := math.Max(0.05, triggerPrice*buf)
+	return math.Round(v*20) / 20
+}
+
+// BuildGTTPlaceArgs builds the `kite gtt place` invocation for NRML server-side protection previews
+// with a marketable limit buffer so triggered GTTs fill promptly instead of sitting open.
 func (c *Client) BuildGTTPlaceArgs(intent models.OrderIntent, triggerPrice, lastPrice float64) []string {
 	condJSON, _ := json.Marshal(map[string]any{
 		"exchange":       intent.Exchange,
@@ -221,6 +253,7 @@ func (c *Client) BuildGTTPlaceArgs(intent models.OrderIntent, triggerPrice, last
 	if intent.TransactionType == "BUY" {
 		exitSide = "SELL"
 	}
+	limitPrice := GTTLimitPrice(exitSide, triggerPrice)
 	ordersJSON, _ := json.Marshal([]map[string]any{{
 		"exchange":         intent.Exchange,
 		"tradingsymbol":    intent.Tradingsymbol,
@@ -228,11 +261,46 @@ func (c *Client) BuildGTTPlaceArgs(intent models.OrderIntent, triggerPrice, last
 		"quantity":         intent.Quantity,
 		"order_type":       "LIMIT",
 		"product":          string(intent.Product),
-		"price":            triggerPrice,
+		"price":            limitPrice,
 	}})
 	args := []string{
 		"--json",
 		"gtt", "place",
+		"--type", "single",
+		"--condition-json", string(condJSON),
+		"--orders-json", string(ordersJSON),
+	}
+	if c.EffectiveDryRun() {
+		args = append(args, "--dry-run")
+	} else {
+		args = append(args, "--confirm")
+	}
+	return args
+}
+
+// BuildGTTModifyArgs builds the `kite gtt modify` invocation to update a standing NRML GTT stop-loss
+// (for example, when P2 MFE Profit-Floor Lock raises the surviving leg's stop-loss or rec_mtc moves SL to cost).
+func (c *Client) BuildGTTModifyArgs(triggerID, exchange, tradingsymbol, exitSide, product string, qty int, triggerPrice, lastPrice float64) []string {
+	condJSON, _ := json.Marshal(map[string]any{
+		"exchange":       exchange,
+		"tradingsymbol":  tradingsymbol,
+		"trigger_values": []float64{triggerPrice},
+		"last_price":     lastPrice,
+	})
+	limitPrice := GTTLimitPrice(exitSide, triggerPrice)
+	ordersJSON, _ := json.Marshal([]map[string]any{{
+		"exchange":         exchange,
+		"tradingsymbol":    tradingsymbol,
+		"transaction_type": exitSide,
+		"quantity":         qty,
+		"order_type":       "LIMIT",
+		"product":          product,
+		"price":            limitPrice,
+	}})
+	args := []string{
+		"--json",
+		"gtt", "modify",
+		"--trigger-id", triggerID,
 		"--type", "single",
 		"--condition-json", string(condJSON),
 		"--orders-json", string(ordersJSON),
@@ -819,6 +887,112 @@ func (c *Client) GetOrderStatus(ctx context.Context, orderID string) (OrderStatu
 	return res, fmt.Errorf("unexpected orders get response for %s", orderID)
 }
 
+// ListOrders wraps `kite --json orders list` (strictly read-only).
+func (c *Client) ListOrders(ctx context.Context) ([]OrderStatusResult, error) {
+	out, err := c.run(ctx, "--json", "orders", "list")
+	if err != nil {
+		return nil, err
+	}
+	var direct []OrderStatusResult
+	if json.Unmarshal(out, &direct) == nil {
+		return direct, nil
+	}
+	var env struct {
+		Data   []OrderStatusResult `json:"data"`
+		Orders []OrderStatusResult `json:"orders"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return nil, fmt.Errorf("parse orders list: %w", err)
+	}
+	if env.Orders != nil {
+		return env.Orders, nil
+	}
+	return env.Data, nil
+}
+
+// ListGTTs wraps `kite --json gtt list` (strictly read-only).
+func (c *Client) ListGTTs(ctx context.Context) ([]GTTListEntry, error) {
+	out, err := c.run(ctx, "--json", "gtt", "list")
+	if err != nil {
+		return nil, err
+	}
+	type rawGTT struct {
+		ID            any    `json:"id"`
+		TriggerID     any    `json:"trigger_id"`
+		Status        string `json:"status"`
+		Tradingsymbol string `json:"tradingsymbol"`
+		Condition     struct {
+			Tradingsymbol string `json:"tradingsymbol"`
+		} `json:"condition"`
+		Orders []struct {
+			Tradingsymbol string `json:"tradingsymbol"`
+			Result        struct {
+				OrderResult struct {
+					OrderID string `json:"order_id"`
+				} `json:"order_result"`
+				OrderID string `json:"order_id"`
+			} `json:"result"`
+		} `json:"orders"`
+	}
+	parseSlice := func(items []rawGTT) []GTTListEntry {
+		res := make([]GTTListEntry, 0, len(items))
+		for _, it := range items {
+			idVal := it.ID
+			if idVal == nil {
+				idVal = it.TriggerID
+			}
+			idStr := ""
+			switch v := idVal.(type) {
+			case string:
+				idStr = strings.TrimSpace(v)
+			case float64:
+				if v > 0 {
+					idStr = strconv.FormatInt(int64(v), 10)
+				}
+			}
+			tsym := strings.TrimSpace(it.Tradingsymbol)
+			if tsym == "" {
+				tsym = strings.TrimSpace(it.Condition.Tradingsymbol)
+			}
+			trigOID := ""
+			for _, ord := range it.Orders {
+				if tsym == "" && ord.Tradingsymbol != "" {
+					tsym = strings.TrimSpace(ord.Tradingsymbol)
+				}
+				if ord.Result.OrderResult.OrderID != "" {
+					trigOID = strings.TrimSpace(ord.Result.OrderResult.OrderID)
+				} else if ord.Result.OrderID != "" {
+					trigOID = strings.TrimSpace(ord.Result.OrderID)
+				}
+			}
+			res = append(res, GTTListEntry{
+				ID: idStr, Status: strings.ToLower(strings.TrimSpace(it.Status)),
+				Tradingsymbol: tsym, TriggerOrderID: trigOID,
+			})
+		}
+		return res
+	}
+	var direct []rawGTT
+	if json.Unmarshal(out, &direct) == nil {
+		return parseSlice(direct), nil
+	}
+	var env struct {
+		Data     []rawGTT `json:"data"`
+		Triggers []rawGTT `json:"triggers"`
+		GTTs     []rawGTT `json:"gtts"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return nil, fmt.Errorf("parse gtt list: %w", err)
+	}
+	if env.Triggers != nil {
+		return parseSlice(env.Triggers), nil
+	}
+	if env.GTTs != nil {
+		return parseSlice(env.GTTs), nil
+	}
+	return parseSlice(env.Data), nil
+}
+
 // ModifyOrder wraps `kite --json orders modify` (respecting the Dry-Run double lock).
 func (c *Client) ModifyOrder(ctx context.Context, orderID string, price float64, qty int) (string, error) {
 	args := c.BuildModifyOrderArgs(orderID, price, qty)
@@ -836,6 +1010,39 @@ func (c *Client) CancelOrder(ctx context.Context, orderID string) (string, error
 // PlaceGTTPreview executes `kite --json gtt place` (dry-run unless both safety gates are enabled).
 func (c *Client) PlaceGTTPreview(ctx context.Context, intent models.OrderIntent, triggerPrice, lastPrice float64) (string, error) {
 	args := c.BuildGTTPlaceArgs(intent, triggerPrice, lastPrice)
+	out, err := c.run(ctx, args...)
+	return string(out), err
+}
+
+// ParseGTTTriggerID extracts trigger_id from `kite --json gtt place` output when present.
+func ParseGTTTriggerID(raw string) string {
+	var env struct {
+		TriggerID any `json:"trigger_id"`
+		Data      struct {
+			TriggerID any `json:"trigger_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		return ""
+	}
+	id := env.TriggerID
+	if id == nil {
+		id = env.Data.TriggerID
+	}
+	switch v := id.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		if v > 0 {
+			return strconv.FormatInt(int64(v), 10)
+		}
+	}
+	return ""
+}
+
+// ModifyGTTPreview executes `kite --json gtt modify` (dry-run unless both safety gates are enabled).
+func (c *Client) ModifyGTTPreview(ctx context.Context, triggerID, exchange, tradingsymbol, exitSide, product string, qty int, triggerPrice, lastPrice float64) (string, error) {
+	args := c.BuildGTTModifyArgs(triggerID, exchange, tradingsymbol, exitSide, product, qty, triggerPrice, lastPrice)
 	out, err := c.run(ctx, args...)
 	return string(out), err
 }

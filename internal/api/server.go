@@ -290,6 +290,32 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, s.cfgMgr.Redacted())
 	}))
 
+	mux.HandleFunc("POST /api/settings/preset", auth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Preset string `json:"preset"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid preset JSON.")
+			return
+		}
+		prev := s.cfgMgr.Get()
+		var next models.Settings
+		switch strings.TrimSpace(body.Preset) {
+		case "default", "preset_b_12_5l":
+			next = config.ApplyPresetB(prev)
+		default:
+			writeJSONError(w, http.StatusBadRequest, "Unknown preset. Supported: default, preset_b_12_5l.")
+			return
+		}
+		updated, err := s.cfgMgr.Update(next)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = s.engine.SetControl(updated.SelectionMode, updated.ManualStrategy, updated.DefaultProduct)
+		writeJSON(w, http.StatusOK, s.cfgMgr.Redacted())
+	}))
+
 	mux.HandleFunc("POST /api/mode", auth(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Mode            models.ExecutionMode  `json:"mode"`
@@ -297,6 +323,7 @@ func (s *Server) Handler() http.Handler {
 			FromDate        string                `json:"from_date"`
 			ToDate          string                `json:"to_date"`
 			ReplayScope     string                `json:"replay_scope"`
+			ReplaySource    string                `json:"replay_source"`
 			Symbols         []string              `json:"symbols"`
 			Speed           int                   `json:"speed"`
 			AIMode          models.AIMode         `json:"ai_mode"`
@@ -337,7 +364,7 @@ func (s *Server) Handler() http.Handler {
 					scope = "universe"
 				}
 			}
-			if err := s.engine.StartReplayWithScope(r.Context(), fromDate, toDate, body.Speed, body.AIMode, candles, body.ResetKillSwitch, scope, body.Symbols); err != nil {
+			if err := s.engine.StartReplayWithSource(r.Context(), fromDate, toDate, body.Speed, body.AIMode, candles, body.ResetKillSwitch, scope, body.Symbols, body.ReplaySource); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -392,6 +419,25 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, s.engine.State(r.Context(), false))
+	}))
+
+	mux.HandleFunc("POST /api/live/check", auth(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		err := s.engine.CheckNow(ctx)
+		st := s.engine.State(r.Context(), false)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":    false,
+				"error": err.Error(),
+				"state": st,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"state": st,
+		})
 	}))
 
 	mux.HandleFunc("POST /api/strategy/control", auth(func(w http.ResponseWriter, r *http.Request) {

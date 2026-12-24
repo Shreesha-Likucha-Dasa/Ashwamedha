@@ -11,6 +11,7 @@ import (
 // Extensible at runtime via AddMarketHolidays / SetCustomMarketHolidays.
 var DefaultNSEHolidays = map[string]string{
 	// 2026 NSE Equity Derivatives holidays
+	"2026-01-15": "Maharashtra Civic Election Holiday",
 	"2026-01-26": "Republic Day",
 	"2026-03-03": "Holi",
 	"2026-03-26": "Shri Ram Navami",
@@ -85,4 +86,20 @@ func AdjustToTradingDay(t time.Time) time.Time {
 		d = d.AddDate(0, 0, -1)
 	}
 	return d
+}
+
+// IsFirstTradingDayOfMonth returns true iff t is an NSE trading day and no earlier calendar day
+// in the same IST month is a trading day (exact match to Straddle Lab entry_day = 1).
+func IsFirstTradingDayOfMonth(t time.Time) bool {
+	ist := t.In(clock.IST)
+	if !IsTradingDay(ist) {
+		return false
+	}
+	for day := 1; day < ist.Day(); day++ {
+		prev := time.Date(ist.Year(), ist.Month(), day, 0, 0, 0, 0, clock.IST)
+		if IsTradingDay(prev) {
+			return false
+		}
+	}
+	return true
 }

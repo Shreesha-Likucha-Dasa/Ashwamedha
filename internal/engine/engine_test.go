@@ -28,6 +28,17 @@ func setupTestEngine(t *testing.T, unsafeLive, allowLive bool, lossLimit float64
 	}
 	cfg := cfgMgr.Get()
 	cfg.AllowLive = allowLive
+	// Pin legacy v1/v2.0 defaults explicitly so existing test fixtures preserve exact original scenarios.
+	cfg.DefaultProduct = models.ProductMIS
+	cfg.MarginCapitalINR = 200000
+	cfg.MaxConcurrentBaskets = 1
+	cfg.PhoenixMaxCycleLossINR = 30000
+	cfg.NRMLMaxDailyLossINR = 15000
+	cfg.P5CombSLPct = 35.0
+	cfg.EnabledStrategies = map[string]bool{
+		"P1": true, "P2": true, "P3": true, "P4": true, "P5": true,
+		"S0": true, "S1": true, "S2": true, "S3": true,
+	}
 	cfg.MaxDailyLossINR = lossLimit
 	cfg.BaseLots = 2
 	cfg.MaxLots = 4

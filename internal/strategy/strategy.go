@@ -3,6 +3,7 @@ package strategy
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ type EvalContext struct {
 	SessionMTM      float64
 	HasEnteredToday bool
 	ForceManual     bool // true when user explicitly locked a strategy in MANUAL mode
+	SuppressLegSL   bool // true on mid-day scheduled checkpoints when eval_sl_eod_only=true
 }
 
 // Strategy is implemented deterministically by P1-P5 and S0-S3.
@@ -102,7 +104,44 @@ func snapStep(snap *models.MarketSnapshot) int {
 	return feed.StrikeStep(snap.Underlying)
 }
 
+// snapATM matches Straddle Lab's `_select_atm_v2`: picks the listed strike with BOTH CE and PE
+// quotes (> 0) minimizing |strike - Spot|, iterating ascending so lower strike wins exact ties
+// (e.g., spot 767.5 -> 765 instead of 770, 1127.5 -> 1125, 1365.0 -> 1360). Falls back to
+// RoundStrikeForStep when the snapshot has no listed CE+PE pairs.
 func snapATM(snap *models.MarketSnapshot) int {
+	if snap != nil && len(snap.Quotes) > 0 && snap.Spot > 0 {
+		hasCE := make(map[int]bool)
+		hasPE := make(map[int]bool)
+		for _, q := range snap.Quotes {
+			if q.LTP <= 0 && q.Bid <= 0 && q.Ask <= 0 {
+				continue
+			}
+			if q.OptionType == "CE" {
+				hasCE[q.Strike] = true
+			} else if q.OptionType == "PE" {
+				hasPE[q.Strike] = true
+			}
+		}
+		var valid []int
+		for k := range hasCE {
+			if hasPE[k] {
+				valid = append(valid, k)
+			}
+		}
+		if len(valid) > 0 {
+			sort.Ints(valid)
+			best := valid[0]
+			bestDist := math.Abs(float64(best) - snap.Spot)
+			for _, k := range valid[1:] {
+				d := math.Abs(float64(k) - snap.Spot)
+				if d < bestDist { // strict < keeps lower strike on exact midpoint ties
+					best = k
+					bestDist = d
+				}
+			}
+			return best
+		}
+	}
 	return feed.RoundStrikeForStep(snap.Spot, snapStep(snap))
 }
 
@@ -213,19 +252,69 @@ func checkCommonExits(ctx EvalContext, legs []models.PositionLeg) []models.Order
 			}
 		}
 
-		// 4. Leg-wise stop loss.
-		if leg.StopLossPrice > 0 {
-			if leg.Side == "SELL" && curr >= leg.StopLossPrice {
-				exits = append(exits, exitIntent(leg, curr, ctx.Snapshot.StepIndex, "LEG_SL"))
-				continue
-			}
-			if leg.Side == "BUY" && curr <= leg.StopLossPrice {
-				exits = append(exits, exitIntent(leg, curr, ctx.Snapshot.StepIndex, "LEG_SL"))
+		// 4. Leg-wise stop loss (skipped on mid-day scheduled checkpoints when eval_sl_eod_only=true).
+		// Uses exact standing GTT OHLC fill rules when Open/High/Low bar data is present.
+		if !ctx.SuppressLegSL && leg.StopLossPrice > 0 {
+			if hit, fill := EvalStandingGTTStopLoss(leg.Side, leg.StopLossPrice, q, curr); hit {
+				exits = append(exits, exitIntent(leg, fill, ctx.Snapshot.StepIndex, "LEG_SL"))
 				continue
 			}
 		}
 	}
 	return exits
+}
+
+// EvalStandingGTTStopLoss replicates Straddle Lab's exact standing-GTT stop-loss check:
+//   - When OHLC bar data is present (Open/High/Low > 0):
+//     * SELL (short, SL above entry): Open >= SL -> fill at Open (gap-through); else High >= SL -> fill at SL.
+//     * BUY  (long,  SL below entry): 0 < Open <= SL -> fill at Open (gap-through); else 0 < Low <= SL -> fill at SL.
+//   - Otherwise (tick / synthetic quote with Open=High=Low=0): compares fallbackClose against SL.
+func EvalStandingGTTStopLoss(side string, slPrice float64, q models.OptionQuote, fallbackClose float64) (bool, float64) {
+	if slPrice <= 0 {
+		return false, 0
+	}
+	hasOHLC := q.Open > 0 || q.High > 0 || q.Low > 0
+	if hasOHLC {
+		if side == "SELL" {
+			if q.Open >= slPrice {
+				return true, round2(q.Open)
+			}
+			if q.High >= slPrice {
+				return true, round2(slPrice)
+			}
+			return false, 0
+		}
+		if q.Open > 0 && q.Open <= slPrice {
+			return true, round2(q.Open)
+		}
+		if q.Low > 0 && q.Low <= slPrice {
+			return true, round2(slPrice)
+		}
+		return false, 0
+	}
+	if side == "SELL" && fallbackClose >= slPrice {
+		return true, fallbackClose
+	}
+	if side == "BUY" && fallbackClose <= slPrice {
+		return true, fallbackClose
+	}
+	return false, 0
+}
+
+// ApplyRecoveryMoveToCost implements Straddle Lab's `rec_mtc = True` on 2-leg recovery short strangles:
+// when one leg closes (SL hit) and a single SELL recovery leg survives in the same GroupID,
+// move its StopLossPrice down to min(StopLossPrice, EntryPrice) (breakeven).
+// Returns true if StopLossPrice was lowered.
+func ApplyRecoveryMoveToCost(leg *models.PositionLeg) bool {
+	if leg == nil || leg.Status != "OPEN" || leg.PhoenixRound <= 0 || leg.Side != "SELL" {
+		return false
+	}
+	if leg.EntryPrice > 0 && (leg.StopLossPrice <= 0 || leg.EntryPrice < leg.StopLossPrice) {
+		leg.StopLossPrice = round2(leg.EntryPrice)
+		leg.GTTTriggerPrice = leg.StopLossPrice
+		return true
+	}
+	return false
 }
 
 func exitIntent(leg models.PositionLeg, limitPrice float64, step int, reason string) models.OrderIntent {
@@ -341,9 +430,12 @@ func BuildPhoenixRecoveryIntents(cycle models.PhoenixCycle, snap *models.MarketS
 		return nil
 	}
 	roundNum := cycle.RoundCurrent + 1
+	// Match single_leg_v3_1.py & backtester_v3.py: R1 uses 35% PT only on same-expiry recovery;
+	// if R1 skips same expiry and opens on next monthly expiry, it uses rec_r2_pt = 40% (and R2+ uses 40%).
 	ptPct := 0.35
 	capMult := 3
-	if roundNum >= 2 {
+	sameExpR1 := roundNum == 1 && (cycle.LastExpiry == "" || cycle.LastExpiry == snap.Expiry)
+	if !sameExpR1 {
 		ptPct = 0.40
 		if cycle.Strategy == models.StrategyP2 {
 			capMult = 5
@@ -353,9 +445,33 @@ func BuildPhoenixRecoveryIntents(cycle models.PhoenixCycle, snap *models.MarketS
 	atm := snapATM(snap)
 	groupID := fmt.Sprintf("%sR%d-%s-%d", cycle.Strategy, roundNum, clock.TradingDateIST(snap.Timestamp), snap.StepIndex)
 
-	// P3 / P4: Single-leg OTM+1 Short CE recovery.
+	// P3 / P4: Single-leg OTM+1 Short CE recovery (sorted strike index matching single_leg_v3_1.py).
 	if cycle.Strategy == models.StrategyP3 || cycle.Strategy == models.StrategyP4 {
-		q, ok := findOption(snap, atm+step, "CE")
+		recStrike := atm + step
+		strikeSet := make(map[int]bool)
+		var strikes []int
+		for _, sq := range snap.Quotes {
+			if !strikeSet[sq.Strike] {
+				strikeSet[sq.Strike] = true
+				strikes = append(strikes, sq.Strike)
+			}
+		}
+		if len(strikes) >= 2 {
+			sort.Ints(strikes)
+			ai := -1
+			for i, k := range strikes {
+				if k == atm {
+					ai = i
+					break
+				}
+			}
+			if ai >= 0 && ai+1 < len(strikes) {
+				recStrike = strikes[ai+1]
+			} else if ai >= 0 {
+				return nil
+			}
+		}
+		q, ok := findOption(snap, recStrike, "CE")
 		if !ok || q.Bid <= 0.5 {
 			return nil
 		}
@@ -377,16 +493,40 @@ func BuildPhoenixRecoveryIntents(cycle models.PhoenixCycle, snap *models.MarketS
 	}
 
 	// P2: OTM+1 Short Strangle with 7D trend filter (threshold = 3.0% per backtester_v3.py long_phoenix_8).
+	// Pick OTM+1 by sorted available strike index (strikes[atmIdx +/- 1]), falling back to atm +/- step.
+	ceStrike, peStrike := atm+step, atm-step
+	strikeSet := make(map[int]bool)
+	var strikes []int
+	for _, q := range snap.Quotes {
+		if !strikeSet[q.Strike] {
+			strikeSet[q.Strike] = true
+			strikes = append(strikes, q.Strike)
+		}
+	}
+	if len(strikes) >= 3 {
+		sort.Ints(strikes)
+		atmIdx := 0
+		bestDist := math.MaxFloat64
+		for i, k := range strikes {
+			if d := math.Abs(float64(k) - snap.Spot); d < bestDist {
+				bestDist = d
+				atmIdx = i
+			}
+		}
+		ceStrike = strikes[min(len(strikes)-1, atmIdx+1)]
+		peStrike = strikes[max(0, atmIdx-1)]
+	}
+	ceQ, okCE := findOption(snap, ceStrike, "CE")
+	peQ, okPE := findOption(snap, peStrike, "PE")
+	// Match backtester_v3.py line 676: require BOTH OTM+1 quotes valid (> 0.5) before trend filter.
+	if !okCE || !okPE || ceQ.Bid <= 0.5 || peQ.Bid <= 0.5 {
+		return nil
+	}
 	sellCE, sellPE := true, true
 	if snap.Trend7DPct > 3.0 {
 		sellCE = false
 	} else if snap.Trend7DPct < -3.0 {
 		sellPE = false
-	}
-	ceQ, okCE := findOption(snap, atm+step, "CE")
-	peQ, okPE := findOption(snap, atm-step, "PE")
-	if (sellCE && (!okCE || ceQ.Bid <= 0.5)) || (sellPE && (!okPE || peQ.Bid <= 0.5)) {
-		return nil
 	}
 	netCr := 0.0
 	if sellCE {

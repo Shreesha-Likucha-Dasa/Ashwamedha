@@ -32,6 +32,9 @@ export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps
   const [fromDate, setFromDate] = useState('2026-12-22');
   const [toDate, setToDate] = useState('2026-12-22');
   const [replayScope, setReplayScope] = useState<'universe' | 'single'>('universe');
+  const [replaySource, setReplaySource] = useState<'bhavcopy' | 'candles'>(
+    state.bhavcopy_available ? 'bhavcopy' : 'candles'
+  );
   const [singleSymbol, setSingleSymbol] = useState(state.snapshot?.underlying || 'NIFTY');
   const [speed, setSpeed] = useState(60);
   const [aiMode, setAIMode] = useState<AIMode>('mock');
@@ -62,6 +65,10 @@ export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps
       // ignore
     }
   };
+
+  useEffect(() => {
+    if (state.bhavcopy_available) setReplaySource('bhavcopy');
+  }, [state.bhavcopy_available]);
 
   useEffect(() => {
     loadEvents(eventsLimit, evCategory, evSearch, allRooms);
@@ -103,6 +110,7 @@ export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps
         body: JSON.stringify({
           mode: 'replay',
           replay_scope: replayScope,
+          replay_source: replaySource,
           symbols: replayScope === 'single' ? [singleSymbol] : undefined,
           from_date: fromDate,
           to_date: end,
@@ -197,6 +205,43 @@ export function LabView({ state, instruments, onRefresh, onToast }: LabViewProps
               Historical Replay
               <InfoTooltip title="After-Hours Replay" text={HELP.modes.replay} />
             </h2>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-[11px] text-zinc-400">Data Source</label>
+            <div className="grid grid-cols-1 gap-1.5 rounded-xl bg-[#0D1119] border border-white/10 p-1">
+              <button
+                type="button"
+                disabled={!state.bhavcopy_available}
+                onClick={() => setReplaySource('bhavcopy')}
+                className={`rounded-lg px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors disabled:opacity-40 ${
+                  replaySource === 'bhavcopy'
+                    ? 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                }`}
+              >
+                Real NSE Bhavcopy (Daily OHLC + GTT SL)
+                {!state.bhavcopy_available && (
+                  <span className="block text-[10px] font-normal text-zinc-500">Set bhavcopy_dir in Settings to enable</span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setReplaySource('candles')}
+                className={`rounded-lg px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors ${
+                  replaySource === 'candles'
+                    ? 'bg-amber-500/20 text-amber-200 border border-amber-500/35'
+                    : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                }`}
+              >
+                Kite 1-Min Candles (Synthetic Option Chain)
+              </button>
+            </div>
+            {replaySource === 'candles' && (
+              <p className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-1.5 text-[10px] text-amber-200">
+                Option prices in 1-min candle replay are model-estimated (Black-Scholes). Use Real NSE Bhavcopy for Straddle Lab parity.
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">

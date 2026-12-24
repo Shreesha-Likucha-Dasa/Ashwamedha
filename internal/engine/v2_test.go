@@ -186,7 +186,7 @@ func TestPhoenixBudgeterAutoDownscalesWithoutDistortingSL(t *testing.T) {
 }
 
 func TestScannerRankAndFallbackToSecondCandidate(t *testing.T) {
-	now := time.Date(2026, 12, 22, 10, 0, 0, 0, clock.IST)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, clock.IST)
 	cfg := config.DefaultSettings()
 	cfg.MinScannerScore = 60
 	cfg.MaxDailyLossINR = 250000
@@ -195,12 +195,12 @@ func TestScannerRankAndFallbackToSecondCandidate(t *testing.T) {
 	// Candidate #1 NIFTY has a wide illiquid spread -> rejected; Candidate #2 RELIANCE passes -> promoted!
 	inputs := []scanner.Stage2Input{
 		{
-			Metrics: scanner.SpotMetrics{Info: models.InstrumentInfo{Symbol: "NIFTY", Category: "INDEX", DefaultLotSize: 65}, Spot: 25500, VIX: 14, Expiry: "2026-12-29", DTE: 7, TradingDTE: 5},
+			Metrics: scanner.SpotMetrics{Info: models.InstrumentInfo{Symbol: "NIFTY", Category: "INDEX", DefaultLotSize: 65}, Spot: 25500, VIX: 14, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7},
 			CE:      &models.OptionQuote{Tradingsymbol: "NCE", LTP: 100, BuyDepth: []models.DepthLevel{{Price: 90, Quantity: 1000}}, SellDepth: []models.DepthLevel{{Price: 110, Quantity: 1000}}},
 			PE:      &models.OptionQuote{Tradingsymbol: "NPE", LTP: 100, BuyDepth: []models.DepthLevel{{Price: 99, Quantity: 1000}}, SellDepth: []models.DepthLevel{{Price: 101, Quantity: 1000}}},
 		},
 		{
-			Metrics: scanner.SpotMetrics{Info: models.InstrumentInfo{Symbol: "RELIANCE", Category: "STOCK", DefaultLotSize: 500}, Spot: 1300, VIX: 14, Expiry: "2026-12-29", DTE: 7, TradingDTE: 5},
+			Metrics: scanner.SpotMetrics{Info: models.InstrumentInfo{Symbol: "RELIANCE", Category: "STOCK", DefaultLotSize: 500}, Spot: 1300, VIX: 14, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7},
 			CE:      &models.OptionQuote{Tradingsymbol: "RCE", LTP: 30, BuyDepth: []models.DepthLevel{{Price: 29.8, Quantity: 2000}}, SellDepth: []models.DepthLevel{{Price: 30.2, Quantity: 2000}}},
 			PE:      &models.OptionQuote{Tradingsymbol: "RPE", LTP: 30, BuyDepth: []models.DepthLevel{{Price: 29.8, Quantity: 2000}}, SellDepth: []models.DepthLevel{{Price: 30.2, Quantity: 2000}}},
 		},

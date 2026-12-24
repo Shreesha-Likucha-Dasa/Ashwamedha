@@ -83,19 +83,19 @@ esac
 		t.Fatal(err)
 	}
 
-	// Tuesday 2026-12-22 10:00 IST -> 7 calendar days to 2026-12-29 monthly expiry.
-	now := time.Date(2026, 12, 22, 10, 0, 0, 0, clock.IST)
+	// Thursday 2026-12-17 10:00 IST -> exact 7 trading days to 2026-12-29 monthly expiry (Dec 25 holiday).
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, clock.IST)
 	eng.mode = models.ModeLiveDry
 	eng.selectionMode = models.SelectAutoAI
 	eng.product = models.ProductMIS
 	eng.activeClk = fixedClock{t: now, virtual: true}
 
-	relChain := feed.BuildOptionChain(now, "RELIANCE", 1300, 14.0, "2026-12-29", 7, 0.05)
+	relChain := feed.BuildOptionChain(now, "RELIANCE", 1300, 14.0, "2026-12-29", 12, 0.05)
 	snap := &models.MarketSnapshot{
 		Timestamp: now, Underlying: "RELIANCE", Spot: 1300, SpotOpen: 1295,
 		SpotHigh: 1308, SpotLow: 1292, PrevClose: 1295, VWAP: 1298,
 		ORBHigh: 1302, ORBLow: 1294, VIX: 14.0, VIXOpen: 14.0,
-		Expiry: "2026-12-29", DTE: 7, TradingDTE: 4, LotSize: 500, StrikeStep: 20,
+		Expiry: "2026-12-29", DTE: 12, TradingDTE: 7, LotSize: 500, StrikeStep: 20,
 		IsStock: true, Quotes: relChain, Source: "test", StepIndex: 5,
 	}
 	eng.activeFeed = &singleSnapFeed{snap: snap}
@@ -107,8 +107,8 @@ esac
 		Conviction: 80, RiskMultiplier: 1.0, AllowNewEntries: true,
 	}
 	sess.scannerCandidates = []models.ScannerCandidate{
-		{Rank: 1, Underlying: "RELIANCE", Category: "STOCK", Strategy: models.StrategyP1, Score: 88, Eligible: true, Expiry: "2026-12-29", DTE: 7, TradingDTE: 4},
-		{Rank: 2, Underlying: "INFY", Category: "STOCK", Strategy: models.StrategyP1, Score: 84, Eligible: true, Expiry: "2026-12-29", DTE: 7, TradingDTE: 4},
+		{Rank: 1, Underlying: "RELIANCE", Category: "STOCK", Strategy: models.StrategyP1, Score: 88, Eligible: true, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7},
+		{Rank: 2, Underlying: "INFY", Category: "STOCK", Strategy: models.StrategyP1, Score: 84, Eligible: true, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7},
 	}
 
 	more, err := eng.Step(context.Background())
@@ -177,15 +177,16 @@ func TestV2Fix_ZerodhaNFOSymbolFormattingAndLocalCache(t *testing.T) {
 }
 
 func TestV2Fix_PhoenixCycleBudgetAndSafeRecovery(t *testing.T) {
-	// 1. Default settings use dedicated phoenix_max_cycle_loss_inr (30000), independent of intraday 5000 limit.
+	// 1. Default settings use dedicated phoenix_max_cycle_loss_inr (₹1,00,000), independent of intraday limit.
 	cfg := config.DefaultSettings()
-	if cfg.PhoenixMaxCycleLossINR != 30000 {
-		t.Fatalf("expected default PhoenixMaxCycleLossINR=30000, got %.0f", cfg.PhoenixMaxCycleLossINR)
+	if cfg.PhoenixMaxCycleLossINR != 100000 {
+		t.Fatalf("expected default PhoenixMaxCycleLossINR=100000, got %.0f", cfg.PhoenixMaxCycleLossINR)
 	}
-	cfg.MaxDailyLossINR = 5000 // tight intraday limit must NOT veto multi-week Phoenix cycle
+	cfg.PhoenixMaxCycleLossINR = 30000 // Pin ₹30k cycle cap to verify independence from tight ₹5k intraday cap.
+	cfg.MaxDailyLossINR = 5000         // tight intraday limit must NOT veto multi-week Phoenix cycle
 	plan := risk.PlanPhoenixBudget(models.StrategyP2, "NIFTY", 25500, 65, 1, 300, 0.50, 19500, 420000, cfg)
 	if !plan.Allowed || plan.PlannedCumSLLossINR > cfg.PhoenixMaxCycleLossINR {
-		t.Fatalf("expected Phoenix plan allowed under default ₹30k cycle cap even with ₹5k intraday limit, got %+v", plan)
+		t.Fatalf("expected Phoenix plan allowed under ₹30k cycle cap even with ₹5k intraday limit, got %+v", plan)
 	}
 
 	// 2. Recovery checks per-CycleID (ignores unrelated basket), uses cycle's underlying,
@@ -470,16 +471,16 @@ func TestV22_AutoScanCrossSymbolEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	now := time.Date(2026, 12, 22, 10, 15, 0, 0, clock.IST)
+	now := time.Date(2026, 12, 17, 10, 15, 0, 0, clock.IST)
 	eng.mode = models.ModeReplay
 	eng.selectionMode = models.SelectAutoAI
 	eng.product = models.ProductMIS
 	eng.activeClk = fixedClock{t: now, virtual: true}
 
-	niftyChain := feed.BuildOptionChain(now, "NIFTY", 25500, 14, "2026-12-29", 7, 0.05)
+	niftyChain := feed.BuildOptionChain(now, "NIFTY", 25500, 14, "2026-12-29", 12, 0.05)
 	niftySnap := &models.MarketSnapshot{
 		Timestamp: now, Underlying: "NIFTY", Spot: 25500, SpotOpen: 25480, SpotHigh: 25550, SpotLow: 25450,
-		VIX: 14, Expiry: "2026-12-29", DTE: 7, TradingDTE: 4, LotSize: 65, StrikeStep: 50,
+		VIX: 14, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7, LotSize: 65, StrikeStep: 50,
 		IsStock: false, Quotes: niftyChain, Source: "replay", StepIndex: 5,
 	}
 	eng.activeFeed = &singleSnapFeed{snap: niftySnap}
@@ -494,11 +495,11 @@ func TestV22_AutoScanCrossSymbolEntry(t *testing.T) {
 		Info: models.InstrumentInfo{Symbol: "RELIANCE", Category: "STOCK", DefaultLotSize: 500, DefaultStrikeStep: 20},
 		Spot: 1312, Open: 1290, High: 1320, Low: 1285, Close: 1288,
 		VWAP: 1304, ORBHigh: 1300, ORBLow: 1288, Trend7DPct: 3.4, VIX: 14.5,
-		Expiry: "2026-12-29", DTE: 7, TradingDTE: 4,
+		Expiry: "2026-12-29", DTE: 12, TradingDTE: 7,
 	}
 	sess.scannerCandidates = []models.ScannerCandidate{
-		{Rank: 1, Underlying: "RELIANCE", Category: "STOCK", Strategy: models.StrategyP1, Score: 90, Eligible: true, Expiry: "2026-12-29", DTE: 7, TradingDTE: 4},
-		{Rank: 2, Underlying: "NIFTY", Category: "INDEX", Strategy: models.StrategyP1, Score: 78, Eligible: true, Expiry: "2026-12-29", DTE: 7, TradingDTE: 4},
+		{Rank: 1, Underlying: "RELIANCE", Category: "STOCK", Strategy: models.StrategyP1, Score: 90, Eligible: true, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7},
+		{Rank: 2, Underlying: "NIFTY", Category: "INDEX", Strategy: models.StrategyP1, Score: 78, Eligible: true, Expiry: "2026-12-29", DTE: 12, TradingDTE: 7},
 	}
 
 	// Verify snapshotForSymbol preserves real Stage-1 metrics (not flat Spot*1.003 / Trend7DPct=0).
@@ -1019,25 +1020,27 @@ func TestV23_UnifiedMarginScannerAndEngineMatch(t *testing.T) {
 
 func TestV23_P5DefaultSLAndMaxSingleDebitCap(t *testing.T) {
 	cfg := config.DefaultSettings()
-	if cfg.P5CombSLPct != 35.0 {
-		t.Fatalf("expected default P5CombSLPct=35.0, got %.1f", cfg.P5CombSLPct)
+	if cfg.P5CombSLPct != 0.0 {
+		t.Fatalf("expected default P5CombSLPct=0.0 (CFG_120251 parity), got %.1f", cfg.P5CombSLPct)
 	}
 	if cfg.MaxSingleDebitPct != 20.0 {
 		t.Fatalf("expected default MaxSingleDebitPct=20.0, got %.1f", cfg.MaxSingleDebitPct)
 	}
 
-	// Verify P5 default 35% catastrophe SL triggers cleanly on -36% loss.
+	// Verify configurable 35% catastrophe SL triggers cleanly on -36% loss.
+	cfgSL := cfg
+	cfgSL.P5CombSLPct = 35.0
 	now := time.Date(2026, 12, 5, 11, 0, 0, 0, clock.IST)
 	snap := &models.MarketSnapshot{Timestamp: now, Underlying: "BANKNIFTY", Expiry: "2026-12-29", DTE: 24, StepIndex: 10, Quotes: map[string]models.OptionQuote{}}
 	ex := strategy.NewP5CFG120251().Evaluate(strategy.EvalContext{
-		Now: now, Snapshot: snap, Settings: cfg, Product: models.ProductNRML,
+		Now: now, Snapshot: snap, Settings: cfgSL, Product: models.ProductNRML,
 		OpenLegs: []models.PositionLeg{
 			{ID: "c", GroupID: "G", Strategy: models.StrategyP5, Side: "BUY", Quantity: 30, EntryPrice: 1000, CurrentPrice: 640, UnrealizedPnL: -10800, Status: "OPEN", Expiry: "2026-12-29"},
 			{ID: "p", GroupID: "G", Strategy: models.StrategyP5, Side: "BUY", Quantity: 30, EntryPrice: 1000, CurrentPrice: 640, UnrealizedPnL: -10800, Status: "OPEN", Expiry: "2026-12-29"},
 		},
 	})
 	if len(ex) != 2 || ex[0].Reason != "P5_COMB_SL_35" {
-		t.Fatalf("expected P5 default 35%% SL -> P5_COMB_SL_35, got %+v", ex)
+		t.Fatalf("expected P5 35%% SL -> P5_COMB_SL_35, got %+v", ex)
 	}
 
 	// Verify max_single_debit_pct (20% of ₹2,00,000 = ₹40,000) blocks ₹68,000 BANKNIFTY P5 basket.
@@ -1063,15 +1066,180 @@ func TestV23_TightenedDTEWindowsBlockLateWeekStocks(t *testing.T) {
 		t.Fatalf("expected P4 to block late-week E-3 stock entry, got %+v", got)
 	}
 
-	// Stock P3 (long) requires 5 <= TD <= 7 (blocks E-4!).
-	if risk.InEntryDTEWindow(models.StrategyP3, true, 4, "RELIANCE") || !risk.InEntryDTEWindow(models.StrategyP3, true, 5, "RELIANCE") {
-		t.Fatalf("expected stock P3 window strictly [5,7]")
+	// P3 and P4 exact 7-DTE parity rule (all symbols).
+	if risk.InEntryDTEWindow(models.StrategyP3, true, 5, "RELIANCE") || !risk.InEntryDTEWindow(models.StrategyP3, true, 7, "RELIANCE") {
+		t.Fatalf("expected stock P3 window strictly == 7")
 	}
-	// NIFTY weekly allows [3,6]; BANKNIFTY monthly allows [3,7].
-	if risk.InEntryDTEWindow(models.StrategyP1, false, 7, "NIFTY") || !risk.InEntryDTEWindow(models.StrategyP1, false, 6, "NIFTY") {
-		t.Fatalf("expected NIFTY weekly P1 window strictly [3,6]")
+	if risk.InEntryDTEWindow(models.StrategyP4, true, 5, "RELIANCE") || !risk.InEntryDTEWindow(models.StrategyP4, true, 7, "RELIANCE") {
+		t.Fatalf("expected stock P4 window strictly == 7")
 	}
-	if !risk.InEntryDTEWindow(models.StrategyP1, false, 7, "BANKNIFTY") || risk.InEntryDTEWindow(models.StrategyP1, false, 2, "BANKNIFTY") {
-		t.Fatalf("expected BANKNIFTY monthly P1 window strictly [3,7]")
+	// P1 exact 7-DTE parity rule (all symbols).
+	if !risk.InEntryDTEWindow(models.StrategyP1, false, 7, "NIFTY") || risk.InEntryDTEWindow(models.StrategyP1, false, 6, "NIFTY") {
+		t.Fatalf("expected P1 exact 7-DTE window for NIFTY")
+	}
+	if !risk.InEntryDTEWindow(models.StrategyP1, false, 7, "BANKNIFTY") || risk.InEntryDTEWindow(models.StrategyP1, false, 5, "BANKNIFTY") {
+		t.Fatalf("expected P1 exact 7-DTE window for BANKNIFTY")
+	}
+	if !risk.InEntryDTEWindow(models.StrategyP1, true, 7, "RELIANCE") || risk.InEntryDTEWindow(models.StrategyP1, true, 6, "RELIANCE") {
+		t.Fatalf("expected P1 exact 7-DTE window for stocks")
+	}
+}
+
+func TestV24_GTTReconciliationGapChaseAndCompleteSync(t *testing.T) {
+	// Case 1: Gap-through unfilled OPEN exit order -> chases existing order_id via orders modify, ZERO PlaceOrder calls.
+	eng, paths, st := setupTestEngine(t, true, true, 50000)
+	logFile := filepath.Join(paths.DataDir, "kite_calls.log")
+	fakeKite := filepath.Join(paths.DataDir, "fake_gtt_chase.sh")
+	script := `#!/bin/sh
+echo "$*" >> "` + logFile + `"
+cmd="$*"
+case "$cmd" in
+  *"orders list"*)
+    echo '[{"order_id":"ORDGAP1","tradingsymbol":"NIFTY26DEC25500CE","transaction_type":"BUY","status":"OPEN","filled_quantity":0,"pending_quantity":65,"average_price":0}]'
+    exit 0
+    ;;
+  *"gtt list"*)
+    echo '[{"id":"GTT101","status":"triggered","condition":{"tradingsymbol":"NIFTY26DEC25500CE"},"orders":[{"tradingsymbol":"NIFTY26DEC25500CE","result":{"order_result":{"order_id":"ORDGAP1"}}}]}]'
+    exit 0
+    ;;
+  *"orders get"*"ORDGAP1"*)
+    n=$(grep -c "orders modify" "` + logFile + `" 2>/dev/null || echo 0)
+    if [ "$n" -ge 1 ]; then
+      echo '{"order_id":"ORDGAP1","status":"COMPLETE","filled_quantity":65,"pending_quantity":0,"average_price":185.50}'
+    else
+      echo '{"order_id":"ORDGAP1","status":"OPEN","filled_quantity":0,"pending_quantity":65,"average_price":0}'
+    fi
+    exit 0
+    ;;
+  *"orders modify"*)
+    echo '{"order_id":"ORDGAP1","status":"OK"}'
+    exit 0
+    ;;
+  *"market quote"*)
+    echo '{"NFO:NIFTY26DEC25500CE":{"last_price":184.0,"depth":{"buy":[{"price":183.5,"quantity":1000}],"sell":[{"price":184.5,"quantity":1000}]}}}'
+    exit 0
+    ;;
+  *)
+    echo '{}'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeKite, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eng.kiteClient = kite.NewClient(fakeKite, paths.KiteConfig, true, func() bool { return true })
+	eng.mode = models.ModeLiveDry
+	now := time.Date(2026, 12, 18, 9, 25, 0, 0, clock.IST)
+	eng.activeClk = fixedClock{t: now, virtual: true}
+
+	leg1 := models.PositionLeg{
+		ID: "leg-gap-1", GroupID: "GRP1", Strategy: models.StrategyP1, Mode: models.ModeLiveDry,
+		Product: models.ProductNRML, Underlying: "NIFTY", Exchange: "NFO",
+		Tradingsymbol: "NIFTY26DEC25500CE", Strike: 25500, OptionType: "CE", Expiry: "2026-12-29",
+		Side: "SELL", Quantity: 65, Lots: 1, EntryPrice: 120, CurrentPrice: 184,
+		StopLossPrice: 180, GTTTriggerPrice: 180, GTTTriggerID: "GTT101",
+		OpenedAt: now.AddDate(0, 0, -1), Status: "OPEN",
+	}
+	sess := eng.sessLocked()
+	sess.openLegs = []models.PositionLeg{leg1}
+	_ = st.UpsertPosition(leg1)
+
+	eng.reconcileBrokerGTTs(context.Background())
+
+	rawCalls, _ := os.ReadFile(logFile)
+	calls := string(rawCalls)
+	if !strings.Contains(calls, "orders modify --order-id ORDGAP1") {
+		t.Fatalf("expected ModifyOrder chase on existing ORDGAP1, got calls:\n%s", calls)
+	}
+	if strings.Contains(calls, "orders place") {
+		t.Fatalf("MUST NOT issue duplicate orders place during gap chase, got calls:\n%s", calls)
+	}
+	if len(sess.openLegs) != 0 {
+		t.Fatalf("expected leg closed after chase filled COMPLETE, got %+v", sess.openLegs)
+	}
+
+	// Case 2: Broker orders list already shows COMPLETE -> sync AveragePrice fill into SQLite as GTT_SL_FILLED + update Phoenix cycle.
+	logFile2 := filepath.Join(paths.DataDir, "kite_calls2.log")
+	fakeKite2 := filepath.Join(paths.DataDir, "fake_gtt_done.sh")
+	script2 := `#!/bin/sh
+echo "$*" >> "` + logFile2 + `"
+case "$*" in
+  *"orders list"*)
+    echo '[{"order_id":"ORDDONE2","tradingsymbol":"NIFTY26DEC25500PE","transaction_type":"SELL","status":"COMPLETE","filled_quantity":65,"pending_quantity":0,"average_price":40.00}]'
+    exit 0
+    ;;
+  *"gtt list"*)
+    echo '[{"id":"GTT202","status":"triggered","condition":{"tradingsymbol":"NIFTY26DEC25500PE"},"orders":[{"tradingsymbol":"NIFTY26DEC25500PE","result":{"order_result":{"order_id":"ORDDONE2"}}}]}]'
+    exit 0
+    ;;
+  *)
+    echo '{}'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeKite2, []byte(script2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eng.kiteClient = kite.NewClient(fakeKite2, paths.KiteConfig, false, func() bool { return false })
+	cyc := &models.PhoenixCycle{
+		CycleID: "CYC-TEST-2", Strategy: models.StrategyP3, Underlying: "NIFTY",
+		Status: "BASE_OPEN", RoundCurrent: 0, RoundMaxPlanned: 4, BaseLots: 1, LastExpiry: "2026-12-29",
+	}
+	sess.phoenixCycles[cyc.CycleID] = cyc
+	_ = st.UpsertPhoenixCycle(*cyc)
+	leg2 := models.PositionLeg{
+		ID: "leg-done-2", GroupID: "GRP2", Strategy: models.StrategyP3, Mode: models.ModeLiveDry,
+		Product: models.ProductNRML, Underlying: "NIFTY", Exchange: "NFO",
+		Tradingsymbol: "NIFTY26DEC25500PE", Strike: 25500, OptionType: "PE", Expiry: "2026-12-29",
+		Side: "BUY", Quantity: 65, Lots: 1, EntryPrice: 100, CurrentPrice: 42,
+		StopLossPrice: 60, GTTTriggerPrice: 60, GTTTriggerID: "GTT202", CycleID: cyc.CycleID,
+		OpenedAt: now.AddDate(0, 0, -1), Status: "OPEN",
+	}
+	sess.openLegs = []models.PositionLeg{leg2}
+	_ = st.UpsertPosition(leg2)
+
+	eng.reconcileBrokerGTTs(context.Background())
+
+	if len(sess.openLegs) != 0 {
+		t.Fatalf("expected leg2 closed via GTT COMPLETE sync, got %+v", sess.openLegs)
+	}
+	trades, _ := st.ListClosedTradesByMode(models.ModeLiveDry, 10)
+	foundDone := false
+	for _, tr := range trades {
+		if tr.Symbol == "NIFTY26DEC25500PE" && tr.ExitReason == "GTT_SL_FILLED" && tr.ExitPrice == 40.00 {
+			foundDone = true
+		}
+	}
+	if !foundDone {
+		t.Fatalf("expected closed trade GTT_SL_FILLED @ 40.00 in SQLite, got %+v", trades)
+	}
+	if sess.phoenixCycles[cyc.CycleID].Status != "WAITING_NEXT_DTE" || sess.phoenixCycles[cyc.CycleID].CumulativeLoss <= 0 {
+		t.Fatalf("expected Phoenix cycle transitioned to WAITING_NEXT_DTE with loss, got %+v", sess.phoenixCycles[cyc.CycleID])
+	}
+}
+
+func TestV24_NonCompoundedMarginCap(t *testing.T) {
+	eng, _, _ := setupTestEngine(t, false, false, 45000)
+	cfg := eng.cfgMgr.Get()
+	cfg.MarginCapitalINR = 1250000
+	cfg.CompoundProfitsForMargin = false
+	sess := eng.sessLocked()
+	sess.openLegs = nil
+	sess.realizedPnL = 300000
+	sess.unrealizedPnL = 0
+
+	if avail := eng.availableFundsLocked(sess, cfg); avail != 1250000 {
+		t.Fatalf("expected non-compounded available funds capped at ₹12,50,000 (+₹3L profit ignored), got %.2f", avail)
+	}
+	sess.realizedPnL = -50000
+	if avail := eng.availableFundsLocked(sess, cfg); avail != 1200000 {
+		t.Fatalf("expected drawdown to reduce non-compounded available funds to ₹12,00,000, got %.2f", avail)
+	}
+	cfg.CompoundProfitsForMargin = true
+	sess.realizedPnL = 300000
+	if avail := eng.availableFundsLocked(sess, cfg); avail != 1550000 {
+		t.Fatalf("expected compounding mode to expose ₹15,50,000, got %.2f", avail)
 	}
 }

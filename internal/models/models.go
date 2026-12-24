@@ -158,6 +158,9 @@ type OptionQuote struct {
 	Expiry        string       `json:"expiry"`      // YYYY-MM-DD
 	DTE           int          `json:"dte"`
 	LTP           float64      `json:"ltp"`
+	Open          float64      `json:"open,omitempty"`
+	High          float64      `json:"high,omitempty"`
+	Low           float64      `json:"low,omitempty"`
 	Bid           float64      `json:"bid"`
 	Ask           float64      `json:"ask"`
 	IV            float64      `json:"iv"`
@@ -339,6 +342,7 @@ type PositionLeg struct {
 	PeakPrice       float64       `json:"peak_price"`
 	StopLossPrice   float64       `json:"stop_loss_price"`
 	GTTTriggerPrice float64       `json:"gtt_trigger_price"`
+	GTTTriggerID    string        `json:"gtt_trigger_id,omitempty"`
 	ChargesPaid       float64       `json:"charges_paid"`
 	UnrealizedPnL     float64       `json:"unrealized_pnl"`
 	GroupNetCredit    float64       `json:"group_net_credit,omitempty"`
@@ -423,6 +427,7 @@ type ChargesBreakdown struct {
 	Brokerage   float64 `json:"brokerage"`
 	STT         float64 `json:"stt"`
 	ExchangeTxn float64 `json:"exchange_txn"`
+	IPFT        float64 `json:"ipft,omitempty"`
 	SEBI        float64 `json:"sebi"`
 	StampDuty   float64 `json:"stamp_duty"`
 	GST         float64 `json:"gst"`
@@ -440,7 +445,9 @@ type Settings struct {
 	Underlying               string          `json:"underlying"` // NIFTY, BANKNIFTY, or NIFTY 50 stock
 	ScannerEnabled           bool            `json:"scanner_enabled"`
 	EnabledStrategies        map[string]bool `json:"enabled_strategies"`
-	MaxConcurrentBaskets     int             `json:"max_concurrent_baskets"` // default 1 (1-3)
+	MaxConcurrentBaskets     int             `json:"max_concurrent_baskets"` // default 4 (1-6)
+	PhoenixReservePct        float64         `json:"phoenix_reserve_pct"`    // default 30.0 (0-60)
+	BhavcopyDir              string          `json:"bhavcopy_dir"`           // optional local UDiFF Bhavcopy ZIP directory
 	ScannerIntervalMin       int             `json:"scanner_interval_min"`   // default 5 (live-dry)
 	MinScannerScore          int             `json:"min_scanner_score"`      // default 68
 	MaxSpreadPctIndex        float64         `json:"max_spread_pct_index"`   // default 1.5
@@ -448,25 +455,31 @@ type Settings struct {
 	MaxCheapSpreadPts        float64         `json:"max_cheap_spread_pts"`   // default 0.25 (when LTP < ₹15)
 	MinOptionLTP             float64         `json:"min_option_ltp"`         // default 1.50
 	MaxLTPDevPct             float64         `json:"max_ltp_dev_pct"`        // default 2.0
-	EntryTimeoutSec          int             `json:"entry_timeout_sec"`      // default 20
-	LivePollIntervalSec      int             `json:"live_poll_interval_sec"` // default 5 (3-30)
+	EntryTimeoutSec          int             `json:"entry_timeout_sec"`         // default 20
+	LivePollIntervalSec      int             `json:"live_poll_interval_sec"`    // default 5 (3-30, continuous mode)
+	LiveCadenceMode          string          `json:"live_cadence_mode"`         // "scheduled" (default) or "continuous"
+	ScheduledCheckpointsIST  []string        `json:"scheduled_checkpoints_ist"` // default ["09:25","12:30","15:05"]
+	EODDecisionHHMM          string          `json:"eod_decision_hhmm"`         // default "15:05"
+	EvalSLEODOnly            bool            `json:"eval_sl_eod_only"`          // default true for positional NRML
 	UseMarketOrderLiquidExit bool            `json:"use_market_order_liquid_exit"`
-	IndexMinDTEExit          int             `json:"index_min_dte_exit"`         // default 1 (0-2)
+	UseMonthlyExpiryForP1P4  bool            `json:"use_monthly_expiry_for_p1_p4"` // default true (exact Straddle Lab parity)
+	DeliveryCutoffsEnabled   bool            `json:"delivery_cutoffs_enabled"`     // default true (live safety; false in Pure Parity)
+	IndexMinDTEExit          int             `json:"index_min_dte_exit"`           // default 1 (0-2)
 	StockLongExitEDay        int             `json:"stock_long_exit_e_day"`      // default 4
 	StockShortExitEDay       int             `json:"stock_short_exit_e_day"`     // default 1
 	PhoenixMinRounds         int             `json:"phoenix_min_rounds"`           // default 2
 	PhoenixMinTriggerLossINR float64         `json:"phoenix_min_trigger_loss_inr"` // default 500
-	PhoenixMaxCycleLossINR   float64         `json:"phoenix_max_cycle_loss_inr"`   // default 30000
+	PhoenixMaxCycleLossINR   float64         `json:"phoenix_max_cycle_loss_inr"`   // default 100000
 	P5CostPctMin             float64         `json:"p5_cost_pct_min"`              // default 2.0
 	P5CostPctMax             float64         `json:"p5_cost_pct_max"`              // default 4.0
-	P5CombSLPct              float64         `json:"p5_comb_sl_pct"`               // default 35.0 (0 = opt out)
+	P5CombSLPct              float64         `json:"p5_comb_sl_pct"`               // default 0.0 (CFG_120251 parity; >0 enables catastrophe SL)
 	P5MinLegVolume           int             `json:"p5_min_leg_volume"`            // default 20
 	MaxSingleDebitPct        float64         `json:"max_single_debit_pct"`         // default 20.0
 	LotSize                  int             `json:"lot_size"`
 	BaseLots                 int             `json:"base_lots"`
 	MaxLots                  int             `json:"max_lots"`
-	MaxDailyLossINR          float64         `json:"max_daily_loss_inr"`      // MIS default 5000
-	NRMLMaxDailyLossINR      float64         `json:"nrml_max_daily_loss_inr"` // NRML default 15000
+	MaxDailyLossINR          float64         `json:"max_daily_loss_inr"`      // MIS default 15000
+	NRMLMaxDailyLossINR      float64         `json:"nrml_max_daily_loss_inr"` // NRML default 45000
 	MaxDailyOrders           int             `json:"max_daily_orders"`
 	SlippagePts              float64         `json:"slippage_pts"`
 	ExpiryMode               string          `json:"expiry_mode"`           // "auto_roll", "nearest", "next"
@@ -492,6 +505,7 @@ type Settings struct {
 	ClaudeModel              string          `json:"claude_model"`
 	FnOBanList               []string        `json:"fno_ban_list"`
 	MarginCapitalINR         float64         `json:"margin_capital_inr"`
+	CompoundProfitsForMargin bool            `json:"compound_profits_for_margin"` // default false (withdrawal-safe cap)
 	ReentryCooldownMin       int             `json:"reentry_cooldown_min"`
 	MaxEntriesPerDay         int             `json:"max_entries_per_day"`
 	ReplayAutoUnlockNextDay  bool            `json:"replay_auto_unlock_next_day"`
@@ -573,7 +587,13 @@ type DashboardState struct {
 	PhoenixCycles          []PhoenixCycle     `json:"phoenix_cycles"`
 	ExitPendingManualCount int                `json:"exit_pending_manual_count"`
 	SessionExpiredAlert    string             `json:"session_expired_alert,omitempty"`
+	LivePausedExpired      bool               `json:"live_paused_expired,omitempty"`
+	NextCheckpointIST      string             `json:"next_checkpoint_ist,omitempty"`
+	LastCheckpointIST      string             `json:"last_checkpoint_ist,omitempty"`
 	UniverseSources        map[string]string  `json:"universe_sources,omitempty"`
+	BhavcopyDirDetected    string             `json:"bhavcopy_dir_detected,omitempty"`
+	BhavcopyAvailable      bool               `json:"bhavcopy_available,omitempty"`
+	ReplaySource           string             `json:"replay_source,omitempty"`
 	Product                ProductType        `json:"product"`
 	ExpiryMode             string             `json:"expiry_mode"`
 	MTM                    float64            `json:"mtm"`

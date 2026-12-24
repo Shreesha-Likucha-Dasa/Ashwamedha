@@ -59,7 +59,7 @@ func ResolvePaths(dataDir string) (Paths, error) {
 	return p, nil
 }
 
-// DefaultEnabledStrategies returns P1-P5 + S0 enabled as primary, S1-S3 opt-in secondary (default enabled for A/B).
+// DefaultEnabledStrategies returns Mix 1 defaults: P1-P5 + S0 enabled, legacy S1-S3 disabled.
 func DefaultEnabledStrategies() map[string]bool {
 	return map[string]bool{
 		"P1": true,
@@ -68,24 +68,26 @@ func DefaultEnabledStrategies() map[string]bool {
 		"P4": true,
 		"P5": true,
 		"S0": true,
-		"S1": true,
-		"S2": true,
-		"S3": true,
+		"S1": false,
+		"S2": false,
+		"S3": false,
 	}
 }
 
-// DefaultSettings returns conservative Dry-Run-first defaults for KiteEdge v2.
+// DefaultSettings returns out-of-the-box Mix 1 + Preset B-NC defaults (Dry-Run safe).
 func DefaultSettings() models.Settings {
 	return models.Settings{
 		AllowLive:                false,
 		DefaultMode:              models.ModeLiveDry,
-		DefaultProduct:           models.ProductMIS,
+		DefaultProduct:           models.ProductNRML,
 		SelectionMode:            models.SelectAutoAI,
 		ManualStrategy:           models.StrategyS0,
 		Underlying:               "NIFTY",
 		ScannerEnabled:           true,
 		EnabledStrategies:        DefaultEnabledStrategies(),
-		MaxConcurrentBaskets:     1,
+		MaxConcurrentBaskets:     4,
+		PhoenixReservePct:        30.0,
+		BhavcopyDir:              "",
 		ScannerIntervalMin:       5,
 		MinScannerScore:          68,
 		MaxSpreadPctIndex:        1.5,
@@ -95,23 +97,29 @@ func DefaultSettings() models.Settings {
 		MaxLTPDevPct:             2.0,
 		EntryTimeoutSec:          20,
 		LivePollIntervalSec:      5,
+		LiveCadenceMode:          "scheduled",
+		ScheduledCheckpointsIST:  []string{"09:25", "12:30", "15:05"},
+		EODDecisionHHMM:          "15:05",
+		EvalSLEODOnly:            true,
 		UseMarketOrderLiquidExit: false,
+		UseMonthlyExpiryForP1P4:  true,
+		DeliveryCutoffsEnabled:   true,
 		IndexMinDTEExit:          1,
 		StockLongExitEDay:        4,
 		StockShortExitEDay:       1,
 		PhoenixMinRounds:         2,
 		PhoenixMinTriggerLossINR: 500.0,
-		PhoenixMaxCycleLossINR:   30000,
+		PhoenixMaxCycleLossINR:   100000,
 		P5CostPctMin:             2.0,
 		P5CostPctMax:             4.0,
-		P5CombSLPct:              35.0,
+		P5CombSLPct:              0.0,
 		P5MinLegVolume:           20,
 		MaxSingleDebitPct:        20.0,
 		LotSize:                  65,
 		BaseLots:                 1,
 		MaxLots:                  4,
-		MaxDailyLossINR:          5000,
-		NRMLMaxDailyLossINR:      15000,
+		MaxDailyLossINR:          15000,
+		NRMLMaxDailyLossINR:      45000,
 		MaxDailyOrders:           24,
 		SlippagePts:              0.5,
 		ExpiryMode:               "auto_roll",
@@ -134,7 +142,8 @@ func DefaultSettings() models.Settings {
 		GeminiModel:              "gemini-2.5-flash",
 		ClaudeModel:              "claude-sonnet-4-20250514",
 		FnOBanList:               []string{},
-		MarginCapitalINR:         200000,
+		MarginCapitalINR:         1250000,
+		CompoundProfitsForMargin: false,
 		ReentryCooldownMin:       15,
 		MaxEntriesPerDay:         2,
 		ReplayAutoUnlockNextDay:  true,
@@ -193,20 +202,23 @@ func sanitize(s *models.Settings) {
 		}
 		s.EnabledStrategies["S0"] = true // Safe harbor is always enabled.
 	}
-	if s.MaxConcurrentBaskets < 1 || s.MaxConcurrentBaskets > 3 {
-		s.MaxConcurrentBaskets = 1
+	if s.MaxConcurrentBaskets < 1 || s.MaxConcurrentBaskets > 6 {
+		s.MaxConcurrentBaskets = 4
+	}
+	if s.PhoenixReservePct < 0 || s.PhoenixReservePct > 60 {
+		s.PhoenixReservePct = 30.0
 	}
 	if s.ScannerIntervalMin < 1 || s.ScannerIntervalMin > 60 {
 		s.ScannerIntervalMin = 5
 	}
 	if s.PhoenixMaxCycleLossINR <= 0 {
-		s.PhoenixMaxCycleLossINR = 30000
+		s.PhoenixMaxCycleLossINR = 100000
 	}
 	if s.PhoenixMinTriggerLossINR < 0 {
 		s.PhoenixMinTriggerLossINR = 500.0
 	}
 	if s.P5CombSLPct < 0 || s.P5CombSLPct > 100 {
-		s.P5CombSLPct = 35.0
+		s.P5CombSLPct = 0.0
 	}
 	if s.MaxSingleDebitPct <= 0 || s.MaxSingleDebitPct > 100 {
 		s.MaxSingleDebitPct = 20.0
@@ -230,7 +242,7 @@ func sanitize(s *models.Settings) {
 		s.MinOptionLTP = 1.50
 	}
 	if s.NRMLMaxDailyLossINR <= 0 {
-		s.NRMLMaxDailyLossINR = 15000
+		s.NRMLMaxDailyLossINR = 45000
 	}
 	if strings.TrimSpace(s.EntryStartHHMM) == "" {
 		s.EntryStartHHMM = "09:20"
@@ -244,10 +256,19 @@ func sanitize(s *models.Settings) {
 	if s.LivePollIntervalSec < 3 || s.LivePollIntervalSec > 30 {
 		s.LivePollIntervalSec = 5
 	}
+	if s.LiveCadenceMode != "scheduled" && s.LiveCadenceMode != "continuous" {
+		s.LiveCadenceMode = "scheduled"
+	}
+	if len(s.ScheduledCheckpointsIST) == 0 {
+		s.ScheduledCheckpointsIST = []string{"09:25", "12:30", "15:05"}
+	}
+	if strings.TrimSpace(s.EODDecisionHHMM) == "" {
+		s.EODDecisionHHMM = "15:05"
+	}
 	if s.IndexMinDTEExit < 0 || s.IndexMinDTEExit > 2 {
 		s.IndexMinDTEExit = 1
 	}
-	if s.StockLongExitEDay < 1 || s.StockLongExitEDay > 10 {
+	if s.StockLongExitEDay < 0 || s.StockLongExitEDay > 10 {
 		s.StockLongExitEDay = 4
 	}
 	if s.StockShortExitEDay < 0 || s.StockShortExitEDay > 5 {
@@ -261,9 +282,6 @@ func sanitize(s *models.Settings) {
 	}
 	if s.P5CostPctMax <= s.P5CostPctMin || s.P5CostPctMax > 20 {
 		s.P5CostPctMax = 4.0
-	}
-	if s.P5CombSLPct < 0 || s.P5CombSLPct > 100 {
-		s.P5CombSLPct = 0
 	}
 	if s.P5MinLegVolume < 0 {
 		s.P5MinLegVolume = 20
@@ -287,7 +305,7 @@ func sanitize(s *models.Settings) {
 		s.MaxLots = 50
 	}
 	if s.MaxDailyLossINR <= 0 {
-		s.MaxDailyLossINR = 5000
+		s.MaxDailyLossINR = 15000
 	}
 	if s.MaxDailyOrders <= 0 {
 		s.MaxDailyOrders = 24
@@ -353,7 +371,7 @@ func sanitize(s *models.Settings) {
 		s.SelectionMode = models.SelectAutoAI
 	}
 	if s.DefaultProduct != models.ProductMIS && s.DefaultProduct != models.ProductNRML {
-		s.DefaultProduct = models.ProductMIS
+		s.DefaultProduct = models.ProductNRML
 	}
 	if s.DefaultMode != models.ModeLiveDry && s.DefaultMode != models.ModeReplay && s.DefaultMode != models.ModeStress {
 		s.DefaultMode = models.ModeLiveDry
@@ -362,7 +380,7 @@ func sanitize(s *models.Settings) {
 		s.ManualStrategy = models.StrategyS0
 	}
 	if s.MarginCapitalINR <= 0 {
-		s.MarginCapitalINR = 200000
+		s.MarginCapitalINR = 1250000
 	}
 }
 
@@ -453,6 +471,19 @@ func LoadOrGeneratePin(paths Paths) (string, error) {
 	return pin, nil
 }
 
+// ApplyPresetB resets settings to the recommended Mix 1 + Preset B-NC DefaultSettings()
+// while preserving API keys & BhavcopyDir and strictly locking AllowLive=false.
+func ApplyPresetB(prev models.Settings) models.Settings {
+	next := DefaultSettings()
+	next.GeminiAPIKey = prev.GeminiAPIKey
+	next.ClaudeAPIKey = prev.ClaudeAPIKey
+	next.BhavcopyDir = prev.BhavcopyDir
+	next.AllowLive = false // Never enable live orders from a preset button.
+	sanitize(&next)
+	return next
+}
+
+// SavePin persists the dashboard access PIN securely.
 func SavePin(paths Paths, pin string) error {
 	pin = strings.TrimSpace(pin)
 	if len(pin) < 4 {

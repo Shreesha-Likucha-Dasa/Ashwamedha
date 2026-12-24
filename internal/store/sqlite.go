@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS positions (
 	peak_price REAL NOT NULL,
 	stop_loss_price REAL NOT NULL,
 	gtt_trigger_price REAL NOT NULL,
+	gtt_trigger_id TEXT DEFAULT '',
 	charges_paid REAL NOT NULL,
 	unrealized_pnl REAL NOT NULL,
 	group_net_credit REAL DEFAULT 0,
@@ -260,6 +261,7 @@ CREATE INDEX IF NOT EXISTS idx_phoenix_mode ON phoenix_cycles(mode, status);
 		{"positions", "group_net_credit", "REAL DEFAULT 0"},
 		{"positions", "group_initial_debit", "REAL DEFAULT 0"},
 		{"positions", "group_realized_pnl", "REAL DEFAULT 0"},
+		{"positions", "gtt_trigger_id", "TEXT DEFAULT ''"},
 		{"positions", "group_peak_mtm", "REAL DEFAULT 0"},
 		{"positions", "mfe_activated", "INTEGER DEFAULT 0"},
 		{"positions", "cycle_id", "TEXT DEFAULT ''"},
@@ -342,16 +344,17 @@ func (s *Store) UpsertPosition(p models.PositionLeg) error {
 	_, err := s.db.Exec(`
 		INSERT INTO positions(
 			id, group_id, strategy, mode, product, underlying, exchange, tradingsymbol, strike, option_type, expiry,
-			side, quantity, lots, entry_price, current_price, peak_price, stop_loss_price, gtt_trigger_price,
+			side, quantity, lots, entry_price, current_price, peak_price, stop_loss_price, gtt_trigger_price, gtt_trigger_id,
 			charges_paid, unrealized_pnl, group_net_credit, group_initial_debit, group_realized_pnl, group_peak_mtm, mfe_activated, cycle_id, phoenix_round,
 			exit_attempts, exit_order_id, opened_at, status, closed_at, exit_price, realized_pnl, exit_reason,
 			dry_run, gtt_preview
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			current_price=excluded.current_price,
 			peak_price=excluded.peak_price,
 			stop_loss_price=excluded.stop_loss_price,
 			gtt_trigger_price=excluded.gtt_trigger_price,
+			gtt_trigger_id=excluded.gtt_trigger_id,
 			charges_paid=excluded.charges_paid,
 			unrealized_pnl=excluded.unrealized_pnl,
 			group_net_credit=excluded.group_net_credit,
@@ -369,7 +372,7 @@ func (s *Store) UpsertPosition(p models.PositionLeg) error {
 			gtt_preview=excluded.gtt_preview
 	`, p.ID, p.GroupID, string(p.Strategy), string(p.Mode), string(p.Product), p.Underlying, p.Exchange, p.Tradingsymbol,
 		p.Strike, p.OptionType, p.Expiry, p.Side, p.Quantity, p.Lots, p.EntryPrice, p.CurrentPrice, p.PeakPrice,
-		p.StopLossPrice, p.GTTTriggerPrice, p.ChargesPaid, p.UnrealizedPnL, p.GroupNetCredit, p.GroupInitialDebit, p.GroupRealizedPnL, p.GroupPeakMTM,
+		p.StopLossPrice, p.GTTTriggerPrice, p.GTTTriggerID, p.ChargesPaid, p.UnrealizedPnL, p.GroupNetCredit, p.GroupInitialDebit, p.GroupRealizedPnL, p.GroupPeakMTM,
 		boolToInt(p.MFEActivated), p.CycleID, p.PhoenixRound, p.ExitAttempts, p.ExitOrderID,
 		p.OpenedAt.UTC().Format(time.RFC3339Nano), p.Status, closedAt, p.ExitPrice, p.RealizedPnL, p.ExitReason,
 		boolToInt(p.DryRun), p.GTTPreview)
@@ -385,7 +388,7 @@ func scanPositions(rows *sql.Rows) ([]models.PositionLeg, error) {
 		var dry, mfe int
 		if err := rows.Scan(&p.ID, &p.GroupID, &strategy, &mode, &product, &p.Underlying, &p.Exchange, &p.Tradingsymbol,
 			&p.Strike, &p.OptionType, &p.Expiry, &p.Side, &p.Quantity, &p.Lots, &p.EntryPrice, &p.CurrentPrice,
-			&p.PeakPrice, &p.StopLossPrice, &p.GTTTriggerPrice, &p.ChargesPaid, &p.UnrealizedPnL,
+			&p.PeakPrice, &p.StopLossPrice, &p.GTTTriggerPrice, &p.GTTTriggerID, &p.ChargesPaid, &p.UnrealizedPnL,
 			&p.GroupNetCredit, &p.GroupInitialDebit, &p.GroupRealizedPnL, &p.GroupPeakMTM, &mfe, &p.CycleID, &p.PhoenixRound, &p.ExitAttempts, &p.ExitOrderID,
 			&openedAt, &p.Status, &closedAt, &p.ExitPrice, &p.RealizedPnL, &p.ExitReason, &dry, &p.GTTPreview); err != nil {
 			return nil, err
@@ -406,7 +409,7 @@ func scanPositions(rows *sql.Rows) ([]models.PositionLeg, error) {
 }
 
 const positionCols = `id, group_id, strategy, mode, product, COALESCE(underlying,''), exchange, tradingsymbol, strike, option_type, expiry,
-	side, quantity, lots, entry_price, current_price, peak_price, stop_loss_price, gtt_trigger_price,
+	side, quantity, lots, entry_price, current_price, peak_price, stop_loss_price, gtt_trigger_price, COALESCE(gtt_trigger_id,''),
 	charges_paid, unrealized_pnl, COALESCE(group_net_credit,0), COALESCE(group_initial_debit,0), COALESCE(group_realized_pnl,0), COALESCE(group_peak_mtm,0), COALESCE(mfe_activated,0),
 	COALESCE(cycle_id,''), COALESCE(phoenix_round,0), COALESCE(exit_attempts,0), COALESCE(exit_order_id,''),
 	opened_at, status, closed_at, exit_price, realized_pnl, exit_reason, dry_run, gtt_preview`

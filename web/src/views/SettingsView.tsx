@@ -26,6 +26,7 @@ interface SettingsViewProps {
 export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, onToast }: SettingsViewProps) {
   const [form, setForm] = useState<Settings | null>(null);
   const [banText, setBanText] = useState('');
+  const [checkpointsText, setCheckpointsText] = useState('09:25, 12:30, 15:05');
   const [saving, setSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -34,6 +35,7 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
       .then((s) => {
         setForm(s);
         setBanText((s.fno_ban_list || []).join(', '));
+        setCheckpointsText((s.scheduled_checkpoints_ist || ['09:25', '12:30', '15:05']).join(', '));
       })
       .catch(() => {});
   }, []);
@@ -47,6 +49,10 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
         fno_ban_list: banText
           .split(',')
           .map((x) => x.trim().toUpperCase())
+          .filter(Boolean),
+        scheduled_checkpoints_ist: checkpointsText
+          .split(',')
+          .map((x) => x.trim())
           .filter(Boolean),
       };
       const updated = await apiFetch<Settings>('/api/settings', {
@@ -225,7 +231,31 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
 
       {/* Risk Caps & Rules */}
       <section className="glass-card rounded-2xl p-5 space-y-4">
-        <h2 className="text-sm font-semibold text-white">Risk Caps &amp; Strategy Parameters</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-white">Risk Caps &amp; Strategy Parameters</h2>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const updated = await apiFetch<Settings>('/api/settings/preset', {
+                  method: 'POST',
+                  body: JSON.stringify({ preset: 'default' }),
+                });
+                setForm(updated);
+                setBanText((updated.fno_ban_list || []).join(', '));
+                setCheckpointsText((updated.scheduled_checkpoints_ist || ['09:25', '12:30', '15:05']).join(', '));
+                onToast('success', 'Reset to recommended Mix 1 + ₹12.5L Preset B-NC defaults (allow_live=false, API keys & bhavcopy_dir preserved).');
+                onRefresh();
+              } catch (e) {
+                onToast('error', e instanceof Error ? e.message : 'Preset apply failed');
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 transition-colors"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            Reset to Recommended Defaults (₹12.5L Mix 1)
+          </button>
+        </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
           <Field label="Dry-Run Allotted Capital (₹)" help="Virtual funds allocated for Dry-Run, Replay, and Stress. New entries are blocked when required margin exceeds Available Funds.">
             <input
@@ -237,6 +267,17 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
               className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
             />
           </Field>
+          <Field label="Compound Profits?" help="Default OFF (withdrawal-safe): positive profits do not inflate deployable margin above Allotted Capital, while drawdowns still reduce available margin.">
+            <label className="flex items-center gap-2 h-[34px] rounded-xl bg-[#0D1119] border border-white/10 px-3 text-xs text-zinc-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={!!form.compound_profits_for_margin}
+                onChange={(e) => setForm({ ...form, compound_profits_for_margin: e.target.checked })}
+                className="accent-indigo-500"
+              />
+              <span>{form.compound_profits_for_margin ? 'ON (Compounding)' : 'OFF (Capped)'}</span>
+            </label>
+          </Field>
           <Field label="Max Daily Loss MIS (₹)" help={HELP.controls.maxDailyLoss}>
             <input
               type="number"
@@ -245,7 +286,7 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
               className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
             />
           </Field>
-          <Field label="NRML Daily Loss Limit (₹)" help="Positional NRML Kill Switch cap (default ₹15,000), separate from intraday MIS ₹5,000. Overnight unrealized gains are never treated as today's loss floor.">
+          <Field label="NRML Daily Loss Limit (₹)" help="Positional NRML Kill Switch cap (default ₹45,000), separate from intraday MIS ₹15,000. Overnight unrealized gains are never treated as today's loss floor.">
             <input
               type="number"
               min={1000}
@@ -547,8 +588,14 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             <InfoTooltip title="Execution Guards" text={HELP.controls.liquidity} />
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-            <Field label="Max Concurrent Baskets" help="Safe default is 1 so Phoenix reserves stay protected (range 1–3).">
-              <input type="number" min={1} max={3} value={form.max_concurrent_baskets} onChange={(e) => setForm({ ...form, max_concurrent_baskets: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            <Field label="Max Concurrent Baskets" help="Number of simultaneous open strategy baskets across symbols (range 1–6; default 4 for ₹12.5L, e.g. 3 for ₹10L, 5 for ₹15L).">
+              <input type="number" min={1} max={6} value={form.max_concurrent_baskets} onChange={(e) => setForm({ ...form, max_concurrent_baskets: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Phoenix Reserve %" help="Share of equity held back strictly for active Phoenix recovery rounds & MTM cushions so fresh Round-0 entries never starve recovery (default 30%).">
+              <input type="number" min={0} max={60} step={5} value={form.phoenix_reserve_pct} onChange={(e) => setForm({ ...form, phoenix_reserve_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
+            </Field>
+            <Field label="Bhavcopy Archive Dir" help="Optional local folder of UDiFF NSE F&O *_fo_bhavcopy.zip files used by Real Bhavcopy Replay in Lab (auto-detected if blank).">
+              <input type="text" placeholder="auto-detect" value={form.bhavcopy_dir || ''} onChange={(e) => setForm({ ...form, bhavcopy_dir: e.target.value })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
             <Field label="Scanner Interval (min)" help="Cadence for 2-stage NIFTY 50 scan in Live Dry-Run (1–60 min, default 5 min; 15 virtual min in Replay).">
               <input type="number" min={1} max={60} value={form.scanner_interval_min} onChange={(e) => setForm({ ...form, scanner_interval_min: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
@@ -577,7 +624,7 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             <Field label="Phoenix Min Trigger Loss (₹)" help="Skips short-strangle recovery on near-breakeven Round-0 exits below this loss (e.g. -₹28.47 after brokerage marks CLOSED_BREAKEVEN, default ₹500).">
               <input type="number" min={0} step={100} value={form.phoenix_min_trigger_loss_inr} onChange={(e) => setForm({ ...form, phoenix_min_trigger_loss_inr: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
-            <Field label="Phoenix Max Cycle Loss (₹)" help="Dedicated multi-week cycle risk cap for P2/P3/P4 Phoenix budgets, separate from intraday max_daily_loss_inr (default ₹30,000).">
+            <Field label="Phoenix Max Cycle Loss (₹)" help="Dedicated multi-week cycle risk cap for P2/P3/P4 Phoenix budgets, separate from intraday max_daily_loss_inr (default ₹1,00,000).">
               <input type="number" min={1000} step={1000} value={form.phoenix_max_cycle_loss_inr} onChange={(e) => setForm({ ...form, phoenix_max_cycle_loss_inr: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
             <Field label="Stock Long Exit (E-N)" help={HELP.controls.delivery}>
@@ -589,7 +636,34 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             <Field label="Index Min DTE Exit" help="Cash-settled index cutoff (default 1 DTE, range 0–2).">
               <input type="number" min={0} max={2} value={form.index_min_dte_exit} onChange={(e) => setForm({ ...form, index_min_dte_exit: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
-            <Field label="Live Poll Interval (s)" help="Batch market quote cadence in Live Dry-Run (3–30s, default 5s).">
+            <Field label="Live Cadence Mode" help="Scheduled (default) checks only at calm IST checkpoints and sleeps outside market hours; Continuous polls every N seconds.">
+              <select
+                value={form.live_cadence_mode}
+                onChange={(e) => setForm({ ...form, live_cadence_mode: e.target.value as 'scheduled' | 'continuous' })}
+                className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs text-white"
+              >
+                <option value="scheduled">Scheduled (Calm Positional)</option>
+                <option value="continuous">Continuous Polling</option>
+              </select>
+            </Field>
+            <Field label="Checkpoints (HH:MM IST)" help="Comma-separated IST checkpoints when Live Cadence is Scheduled (default 09:25, 12:30, 15:05).">
+              <input
+                type="text"
+                value={checkpointsText}
+                onChange={(e) => setCheckpointsText(e.target.value)}
+                placeholder="09:25, 12:30, 15:05"
+                className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
+              />
+            </Field>
+            <Field label="EOD Decision (HH:MM IST)" help="Full Scanner + Entry/SL/MFE/Phoenix + delivery evaluation time (default 15:05 IST).">
+              <input
+                type="text"
+                value={form.eod_decision_hhmm}
+                onChange={(e) => setForm({ ...form, eod_decision_hhmm: e.target.value })}
+                className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white"
+              />
+            </Field>
+            <Field label="Live Poll Interval (s)" help="Batch market quote cadence when Live Cadence is Continuous (3–30s, default 5s).">
               <input type="number" min={3} max={30} value={form.live_poll_interval_sec} onChange={(e) => setForm({ ...form, live_poll_interval_sec: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
             <Field label="Entry Timeout (s)" help="Cancel unfilled live LIMIT entry orders after this duration and fall back to #2.">
@@ -601,10 +675,10 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             <Field label="P5 Cost Max %" help="CFG_120251 upper cost band gate (default 4.0%).">
               <input type="number" step="0.1" value={form.p5_cost_pct_max} onChange={(e) => setForm({ ...form, p5_cost_pct_max: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
-            <Field label="P5 Catastrophe SL %" help="Combined catastrophe stop for CFG_120251 checked before PT (default 35%; set 0 to opt back into no-SL testing).">
+            <Field label="P5 Catastrophe SL %" help="Combined catastrophe stop for CFG_120251 checked before PT (default 0% for exact CFG_120251 parity; e.g. set 35 for a 35% catastrophe cap).">
               <input type="number" step="1" min={0} max={100} value={form.p5_comb_sl_pct} onChange={(e) => setForm({ ...form, p5_comb_sl_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
-            <Field label="Max Single Debit %" help="Caps any single long debit basket (P2, P3, P5, S2) at this % of equity/capital (default 20% = ₹40k on ₹2L).">
+            <Field label="Max Single Debit %" help="Caps any single long debit basket (P2, P3, P5, S2) at this % of equity/capital (default 20% = ₹2.5L on ₹12.5L).">
               <input type="number" step="1" min={1} max={100} value={form.max_single_debit_pct} onChange={(e) => setForm({ ...form, max_single_debit_pct: Number(e.target.value) })} className="w-full rounded-xl bg-[#0D1119] border border-white/10 px-3 py-2 text-xs font-mono text-white" />
             </Field>
             <Field label="P5 Min Leg Volume" help="Minimum volume on both ATM CE & PE for CFG_120251 (default 20).">
@@ -616,7 +690,7 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             <div className="text-[11px] font-medium text-zinc-400">Enabled Strategies Pool (Primary P1–P5 + Legacy S1–S3)</div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {[...PRIMARY_STRATEGIES, ...LEGACY_STRATEGIES].map((sid) => {
-                const checked = form.enabled_strategies?.[sid] ?? true;
+                const checked = form.enabled_strategies?.[sid] ?? PRIMARY_STRATEGIES.includes(sid);
                 return (
                   <label key={sid} className="flex items-center gap-2 rounded-xl bg-white/[0.02] border border-white/8 px-3 py-2 text-xs text-zinc-200 cursor-pointer">
                     <input
@@ -638,6 +712,15 @@ export function SettingsView({ state, instruments, onRefresh, onOpenKiteModal, o
             </div>
           </div>
 
+          <label className="flex items-center gap-2.5 rounded-xl bg-white/[0.025] border border-white/8 px-3.5 py-2.5 text-xs text-zinc-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={!!form.eval_sl_eod_only}
+              onChange={(e) => setForm({ ...form, eval_sl_eod_only: e.target.checked })}
+              className="accent-indigo-500"
+            />
+            <span>Evaluate positional <strong>NRML leg stop-losses at EOD only</strong> ({form.eod_decision_hhmm || '15:05'} IST); mid-day checks keep Profit Targets + Hard Kill Switch active</span>
+          </label>
           <label className="flex items-center gap-2.5 rounded-xl bg-white/[0.025] border border-white/8 px-3.5 py-2.5 text-xs text-zinc-200 cursor-pointer">
             <input
               type="checkbox"

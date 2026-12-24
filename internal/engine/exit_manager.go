@@ -302,3 +302,136 @@ func (e *Engine) markExitPendingManual(intent models.OrderIntent, attempts int, 
 	}
 	e.emitEventLocked("CRITICAL", "EXIT", fmt.Sprintf("[%s] EXIT_PENDING_MANUAL %s: %s", e.mode, intent.Tradingsymbol, reason), orderID)
 }
+
+// chaseExistingExitOrder walks an already-triggered, unfilled/partial broker exit order
+// (e.g. a gap-through GTT limit order left OPEN at 09:15 IST) across the live spread via
+// `orders modify` — NEVER placing a duplicate exit order!
+// In Dry-Run mode it logs read-only and never modifies a broker order.
+func (e *Engine) chaseExistingExitOrder(ctx context.Context, snap *models.MarketSnapshot, cfg models.Settings, leg models.PositionLeg, existingOrderID, reason string) bool {
+	exitSide := "BUY"
+	if leg.Side == "BUY" {
+		exitSide = "SELL"
+	}
+	intent := models.OrderIntent{
+		Tag: kite.SanitizeTag("XG" + leg.Tradingsymbol), Strategy: leg.Strategy, GroupID: leg.GroupID,
+		Underlying: leg.Underlying, CycleID: leg.CycleID, PhoenixRound: leg.PhoenixRound,
+		Exchange: leg.Exchange, Tradingsymbol: leg.Tradingsymbol, Strike: leg.Strike,
+		OptionType: leg.OptionType, Expiry: leg.Expiry, TransactionType: exitSide,
+		OrderType: "LIMIT", Product: leg.Product, Quantity: leg.Quantity, Lots: leg.Lots,
+		LimitPrice: leg.CurrentPrice, Reason: reason, IsExit: true,
+	}
+	e.mu.RLock()
+	sess := e.sessLocked()
+	mode := e.mode
+	isVirt := e.activeClk.IsVirtual()
+	now := e.activeClk.Now()
+	runSeq := e.runSeq
+	e.mu.RUnlock()
+
+	dryRun := e.kiteClient.EffectiveDryRun()
+	if dryRun {
+		e.mu.Lock()
+		e.emitEventLocked("WARN", "EXIT", fmt.Sprintf("[%s] Dry-Run: detected unfilled GTT exit order %s for %s (%s) — would chase via orders modify (no duplicate PlaceOrder, read-only in Dry-Run).", mode, existingOrderID, leg.Tradingsymbol, reason), "")
+		e.mu.Unlock()
+		return false
+	}
+
+	var q models.OptionQuote
+	hasQ := false
+	if snap != nil {
+		q, hasQ = snap.Quotes[leg.Tradingsymbol]
+	}
+	refBid, refAsk, ltp := leg.CurrentPrice, leg.CurrentPrice, leg.CurrentPrice
+	if hasQ {
+		if q.Bid > 0 {
+			refBid = q.Bid
+		}
+		if q.Ask > 0 {
+			refAsk = q.Ask
+		}
+		if q.LTP > 0 {
+			ltp = q.LTP
+		}
+	}
+
+	modifyCount := 0
+	fillPrice := ltp
+	filled := false
+	attempts := 0
+	for i, step := range chaseLadder {
+		attempts = i + 1
+		if i > 0 && step.delay > 0 && !isVirt {
+			timer := time.NewTimer(step.delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				e.markExitPendingManual(intent, attempts, existingOrderID, "Context cancelled while chasing GTT exit order")
+				return false
+			case <-timer.C:
+			}
+		}
+		// Refresh live quote depth before each modify attempt.
+		if e.kiteClient.BinaryExists() {
+			full := leg.Exchange + ":" + leg.Tradingsymbol
+			if freshMap, qerr := e.kiteClient.MarketQuoteBatched(ctx, full); qerr == nil {
+				if fq, ok := freshMap[full]; ok {
+					if fq.Bid > 0 {
+						refBid = fq.Bid
+					}
+					if fq.Ask > 0 {
+						refAsk = fq.Ask
+					}
+					if fq.LTP > 0 {
+						ltp = fq.LTP
+					}
+				}
+			}
+		}
+
+		// Step 1: check if already COMPLETE / REJECTED / CANCELLED before modifying.
+		st, err := e.kiteClient.GetOrderStatus(ctx, existingOrderID)
+		if err == nil {
+			upper := strings.ToUpper(st.Status)
+			if upper == "COMPLETE" {
+				filled = true
+				if st.AveragePrice > 0 {
+					fillPrice = risk.SnapTick05(st.AveragePrice)
+				}
+				break
+			}
+			if upper == "REJECTED" || upper == "CANCELLED" {
+				e.markExitPendingManual(intent, attempts, existingOrderID, fmt.Sprintf("GTT exit order %s: %s", upper, st.StatusMessage))
+				e.mu.Lock()
+				if !sess.riskGuard.IsTripped() {
+					sess.riskGuard.TripManually("GTT exit order "+upper+" — manual action required on Kite mobile", sess.realizedPnL+sess.unrealizedPnL, cfg.MaxDailyLossINR)
+				}
+				e.mu.Unlock()
+				return false
+			}
+		}
+		if modifyCount < kite.MaxOrderModifies {
+			nextLimit := ComputeChasingLimit(exitSide, refBid, refAsk, ltp, step.pct)
+			if _, merr := e.kiteClient.ModifyOrder(ctx, existingOrderID, nextLimit, leg.Quantity); merr == nil {
+				modifyCount++
+				e.mu.Lock()
+				e.emitEventLocked("WARN", "EXIT", fmt.Sprintf("[%s] Chasing gap-through GTT exit %s attempt %d/%d via modify → ₹%.2f (order %s)", mode, leg.Tradingsymbol, attempts, len(chaseLadder), nextLimit, existingOrderID), "")
+				e.mu.Unlock()
+			}
+		}
+	}
+
+	if !filled {
+		msg := fmt.Sprintf("Gap-through GTT exit %s unfilled after %d modify attempts — manual action required on Kite mobile!", existingOrderID, attempts)
+		e.markExitPendingManual(intent, attempts, existingOrderID, msg)
+		e.mu.Lock()
+		if !sess.riskGuard.IsTripped() {
+			sess.riskGuard.TripManually("Unfilled gap-through GTT exit — manual action required on Kite mobile", sess.realizedPnL+sess.unrealizedPnL, cfg.MaxDailyLossINR)
+		}
+		e.mu.Unlock()
+		return false
+	}
+
+	intent.LimitPrice = fillPrice
+	e.finalizeFilledOrder(ctx, now, mode, isVirt, runSeq, cfg, intent, fillPrice, existingOrderID, "gtt-gap-chase", "", modifyCount, dryRun)
+	return true
+}

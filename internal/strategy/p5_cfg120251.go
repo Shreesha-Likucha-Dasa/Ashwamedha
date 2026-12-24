@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"kite-edge/internal/clock"
@@ -66,7 +67,8 @@ func (s *P5CFG120251) Evaluate(ctx EvalContext) []models.OrderIntent {
 	if td <= 10 {
 		return nil
 	}
-	if !ctx.ForceManual && (td < 16 || td > 24) {
+	// Exact 20-DTE parity rule (matches backtester_v3_2.py resolve_entry_dates_v3_2: no min(20) clamp).
+	if !ctx.ForceManual && td != 20 {
 		return nil
 	}
 
@@ -100,6 +102,14 @@ func (s *P5CFG120251) Evaluate(ctx EvalContext) []models.OrderIntent {
 	}
 
 	groupID := fmt.Sprintf("P5-%s-%d", clock.TradingDateIST(ctx.Now), ctx.Snapshot.StepIndex)
+	// When P5CombSLPct > 0 in live mode, attach a broker-side GTT catastrophe trigger preview
+	// WITHOUT setting StopLossPrice (so P5's combined EOD Close SL stays pure and isn't pre-empted per-leg).
+	ceGTT, peGTT := 0.0, 0.0
+	if ctx.Settings.P5CombSLPct > 0 {
+		mult := math.Max(0.05, 1.0-(ctx.Settings.P5CombSLPct/100.0))
+		ceGTT = risk.SnapTick05(math.Max(0.05, ce.Ask*mult))
+		peGTT = risk.SnapTick05(math.Max(0.05, pe.Ask*mult))
+	}
 	return []models.OrderIntent{
 		{
 			Tag: makeTag("P5B", ctx.Snapshot.StepIndex, ce.Strike, "CE"),
@@ -107,6 +117,7 @@ func (s *P5CFG120251) Evaluate(ctx EvalContext) []models.OrderIntent {
 			Tradingsymbol: ce.Tradingsymbol, Strike: ce.Strike, OptionType: "CE", Expiry: ctx.Snapshot.Expiry,
 			TransactionType: "BUY", OrderType: "LIMIT", Product: ctx.Product, Quantity: qty, Lots: lots,
 			LimitPrice: risk.SnapTick05(ce.Ask), Reason: fmt.Sprintf("P5_CFG120251_CE_%.2fPCT", costPct),
+			GTTTriggerPrice: ceGTT,
 		},
 		{
 			Tag: makeTag("P5B", ctx.Snapshot.StepIndex, pe.Strike, "PE"),
@@ -114,6 +125,7 @@ func (s *P5CFG120251) Evaluate(ctx EvalContext) []models.OrderIntent {
 			Tradingsymbol: pe.Tradingsymbol, Strike: pe.Strike, OptionType: "PE", Expiry: ctx.Snapshot.Expiry,
 			TransactionType: "BUY", OrderType: "LIMIT", Product: ctx.Product, Quantity: qty, Lots: lots,
 			LimitPrice: risk.SnapTick05(pe.Ask), Reason: fmt.Sprintf("P5_CFG120251_PE_%.2fPCT", costPct),
+			GTTTriggerPrice: peGTT,
 		},
 	}
 }

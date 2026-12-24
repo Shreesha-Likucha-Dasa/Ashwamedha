@@ -28,6 +28,10 @@ func (s *P3CELong7DPhoenix4) Name() string          { return "CE Long: 7-DTE ATM
 func (s *P3CELong7DPhoenix4) Evaluate(ctx EvalContext) []models.OrderIntent {
 	myLegs := filterLegs(ctx.OpenLegs, models.StrategyP3)
 	if len(myLegs) > 0 {
+		// Exact single_leg_v3_1.py order: standing GTT OHLC SL check strictly BEFORE PT / expiry.
+		if slExits := checkCommonExits(ctx, myLegs); len(slExits) > 0 {
+			return slExits
+		}
 		if myLegs[0].PhoenixRound > 0 {
 			netCredit := myLegs[0].GroupNetCredit
 			if netCredit <= 0 {
@@ -41,14 +45,15 @@ func (s *P3CELong7DPhoenix4) Evaluate(ctx EvalContext) []models.OrderIntent {
 				return exitAll(myLegs, ctx.Snapshot, fmt.Sprintf("PHOENIX_R%d_PT_%d", myLegs[0].PhoenixRound, int(pt*100)))
 			}
 		}
-		return checkCommonExits(ctx, myLegs)
+		return nil
 	}
 
 	if !canEnterCommon(ctx, 20) {
 		return nil
 	}
+	// Exact 7-DTE parity rule (matches Straddle Lab single_leg_v3_1.py `all_dates[end_i - 8]`).
 	td := tradingDTEOf(ctx.Now, ctx.Snapshot)
-	if !ctx.ForceManual && !risk.InEntryDTEWindow(models.StrategyP3, ctx.Snapshot.IsStock, td, ctx.Snapshot.Underlying) {
+	if !ctx.ForceManual && td != 7 {
 		return nil
 	}
 	dv := risk.CheckDelivery(ctx.Now, ctx.Snapshot.IsStock, "BUY", ctx.Snapshot.Expiry, ctx.Settings)
