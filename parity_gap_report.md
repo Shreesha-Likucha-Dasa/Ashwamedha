@@ -1,5 +1,7 @@
 # Straddle Lab vs. Ashwamedha — Complete 2026 `P1–P5` Parity & ₹10L–₹15L Portfolio Report
 
+> **Stale note (2026-12-24):** generated on data through `2026-12-21`. A re-run through `2026-12-23` gives completed-month parity of P1 99.98%, P2 98.34%, P3 99.63%, P4 98.93%, P5 100.00%, identical between commit `2b3d733` and the live-safety fixes. Jan–Dec "full" rows and the live-rules / portfolio sections (3–5) moved with the new data and have not been regenerated here.
+
 Generated: `2026-12-24 12:28:59 IST` • Dataset: **Real 2026 UDiFF NSE F&O Bhavcopy** (`2026-01-01` → `2026-12-21`, `238` trading dates) • Universe: `NIFTY, BANKNIFTY, RELIANCE, HDFCBANK, ICICIBANK, INFY, TCS, SBIN, LT, BHARTIARTL` • **`P1`, `P2`, and Dry-Run double safety lock untouched**
 
 ## 1. Side-by-Side 2026 Parity Table (`P1–P5`, Pure Parity Mode)
