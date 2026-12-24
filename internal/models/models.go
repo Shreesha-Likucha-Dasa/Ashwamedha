@@ -200,6 +200,7 @@ type MarketSnapshot struct {
 	ATR15            float64                `json:"atr15"`
 	Trend7DPct       float64                `json:"trend_7d_pct,omitempty"`
 	Expiry           string                 `json:"expiry"`
+	MonthlyExpiries  []string               `json:"monthly_expiries,omitempty"`
 	DTE              int                    `json:"dte"`
 	TradingDTE       int                    `json:"trading_dte,omitempty"`
 	LotSize          int                    `json:"lot_size"`

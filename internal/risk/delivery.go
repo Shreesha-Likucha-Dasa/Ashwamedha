@@ -45,6 +45,16 @@ func TradingDaysToExpiry(now time.Time, expiry string) int {
 	return td
 }
 
+// CutoffEvalTime moves a recorded EOD bar (stamped 15:05) to its own session's 15:15 IST cutoff.
+// Live and synthetic snapshots keep their real time.
+func CutoffEvalTime(now time.Time, snapSource string) time.Time {
+	if snapSource != "bhavcopy" {
+		return now
+	}
+	ist := now.In(clock.IST)
+	return time.Date(ist.Year(), ist.Month(), ist.Day(), 15, 15, 0, 0, clock.IST)
+}
+
 // CheckDelivery evaluates side-aware physical settlement rules:
 //   - Indices (NIFTY, BANKNIFTY — cash-settled): honor index_min_dte_exit (default 1).
 //   - Stock Shorts (P1, P4, or any short stock option leg): exempt from E-4..E-2 staggered long-ITM ramp;

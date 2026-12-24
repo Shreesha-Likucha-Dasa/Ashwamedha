@@ -336,24 +336,34 @@ func (e *Engine) maybeAutoSyncBhavcopy(now time.Time) {
 	_, _ = e.launchBhavcopySync(targetDir, fromDate, toDate, false, cfg.BhavcopySyncFOBan, cfg.BhavcopySyncURLTemplate, true, ist)
 }
 
-// mergeRuntimeFOBan merges today's synced fo_ban_history.csv symbols into a copy of cfg.FnOBanList
-// (never mutating user settings.json). Cached by file ModTime.
+// mergeRuntimeFOBan merges today's synced/historical fo_ban_history.csv symbols into a copy of cfg.FnOBanList
+// (checks both <bhavcopy_dir>/fo_ban_history.csv and parent repo's fo_ban_history.csv without mutating settings.json).
 func (e *Engine) mergeRuntimeFOBan(cfg models.Settings, now time.Time) models.Settings {
 	dir := feed.DetectBhavcopyDirWithData(cfg.BhavcopyDir, e.paths.DataDir)
 	if dir == "" {
 		dir = feed.DefaultBhavcopyTargetDir(cfg.BhavcopyDir, e.paths.DataDir)
 	}
 	histPath := filepath.Join(dir, "fo_ban_history.csv")
-	info, err := os.Stat(histPath)
-	if err != nil {
+	parentPath := filepath.Join(filepath.Dir(filepath.Clean(dir)), "fo_ban_history.csv")
+	var latestMod time.Time
+	found := false
+	for _, p := range []string{histPath, parentPath} {
+		if info, err := os.Stat(p); err == nil {
+			found = true
+			if info.ModTime().After(latestMod) {
+				latestMod = info.ModTime()
+			}
+		}
+	}
+	if !found {
 		return cfg
 	}
 
 	e.bhavMu.Lock()
-	if e.banCachePath != histPath || !e.banCacheMod.Equal(info.ModTime()) {
-		e.banCacheMap = feed.LoadFOBanCSV(histPath)
-		e.banCachePath = histPath
-		e.banCacheMod = info.ModTime()
+	if e.banCachePath != dir || !e.banCacheMod.Equal(latestMod) {
+		e.banCacheMap = feed.LoadFOBanHistoryMerged(dir)
+		e.banCachePath = dir
+		e.banCacheMod = latestMod
 	}
 	dayBans := e.banCacheMap[clock.TradingDateIST(now)]
 	e.bhavMu.Unlock()

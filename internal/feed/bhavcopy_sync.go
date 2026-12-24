@@ -488,7 +488,7 @@ func InspectBhavcopyDir(dir string) models.BhavcopyStatus {
 		st.DiskSizeMB = round2(float64(totalBytes) / (1024.0 * 1024.0))
 	}
 
-	banMap := LoadFOBanCSV(filepath.Join(dir, "fo_ban_history.csv"))
+	banMap := LoadFOBanHistoryMerged(dir)
 	if len(banMap) > 0 {
 		var bDates []string
 		for d := range banMap {

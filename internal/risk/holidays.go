@@ -7,9 +7,88 @@ import (
 	"kite-edge/internal/clock"
 )
 
-// DefaultNSEHolidays holds NSE F&O trading holidays (YYYY-MM-DD) for 2026 and 2027.
-// Extensible at runtime via AddMarketHolidays / SetCustomMarketHolidays.
+// DefaultNSEHolidays holds official NSE F&O Equity Derivatives trading holidays (YYYY-MM-DD) for 2021-2027.
+// Extensible at runtime via AddMarketHolidays.
 var DefaultNSEHolidays = map[string]string{
+	// 2021 NSE Equity Derivatives holidays
+	"2021-01-26": "Republic Day",
+	"2021-03-11": "Mahashivratri",
+	"2021-03-29": "Holi",
+	"2021-04-02": "Good Friday",
+	"2021-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+	"2021-04-21": "Ram Navami",
+	"2021-05-13": "Id-Ul-Fitr (Ramzan Id)",
+	"2021-07-21": "Bakri Id",
+	"2021-08-19": "Muharram",
+	"2021-09-10": "Ganesh Chaturthi",
+	"2021-10-15": "Dussehra",
+	"2021-11-05": "Diwali-Balipratipada",
+	"2021-11-19": "Gurunanak Jayanti",
+
+	// 2022 NSE Equity Derivatives holidays
+	"2022-01-26": "Republic Day",
+	"2022-03-01": "Mahashivratri",
+	"2022-03-18": "Holi",
+	"2022-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+	"2022-04-15": "Good Friday",
+	"2022-05-03": "Id-Ul-Fitr (Ramzan Id)",
+	"2022-08-09": "Muharram",
+	"2022-08-15": "Independence Day",
+	"2022-08-31": "Ganesh Chaturthi",
+	"2022-10-05": "Dussehra",
+	"2022-10-26": "Diwali-Balipratipada",
+	"2022-11-08": "Gurunanak Jayanti",
+
+	// 2023 NSE Equity Derivatives holidays
+	"2023-01-26": "Republic Day",
+	"2023-03-07": "Holi",
+	"2023-03-30": "Ram Navami",
+	"2023-04-04": "Mahavir Jayanti",
+	"2023-04-07": "Good Friday",
+	"2023-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+	"2023-05-01": "Maharashtra Day",
+	"2023-06-29": "Bakri Id",
+	"2023-08-15": "Independence Day",
+	"2023-09-19": "Ganesh Chaturthi",
+	"2023-10-02": "Mahatma Gandhi Jayanti",
+	"2023-10-24": "Dussehra",
+	"2023-11-14": "Diwali-Balipratipada",
+	"2023-11-27": "Gurunanak Jayanti",
+	"2023-12-25": "Christmas",
+
+	// 2024 NSE Equity Derivatives holidays
+	"2024-01-22": "Special Holiday (Ayodhya Ram Mandir)",
+	"2024-01-26": "Republic Day",
+	"2024-03-08": "Mahashivratri",
+	"2024-03-25": "Holi",
+	"2024-03-29": "Good Friday",
+	"2024-04-11": "Id-Ul-Fitr (Ramzan Id)",
+	"2024-04-17": "Shri Ram Navami",
+	"2024-05-01": "Maharashtra Day",
+	"2024-05-20": "General Elections (Mumbai)",
+	"2024-06-17": "Bakri Id",
+	"2024-07-17": "Muharram",
+	"2024-08-15": "Independence Day",
+	"2024-10-02": "Mahatma Gandhi Jayanti",
+	"2024-11-15": "Prakash Gurpurb Sri Guru Nanak Dev",
+	"2024-11-20": "Maharashtra Assembly Election",
+	"2024-12-25": "Christmas",
+
+	// 2025 NSE Equity Derivatives holidays
+	"2025-02-26": "Mahashivratri",
+	"2025-03-14": "Holi",
+	"2025-03-31": "Id-Ul-Fitr (Ramzan Id)",
+	"2025-04-10": "Shri Mahavir Jayanti",
+	"2025-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+	"2025-04-18": "Good Friday",
+	"2025-05-01": "Maharashtra Day",
+	"2025-08-15": "Independence Day",
+	"2025-08-27": "Ganesh Chaturthi",
+	"2025-10-02": "Mahatma Gandhi Jayanti / Dussehra",
+	"2025-10-22": "Diwali-Balipratipada",
+	"2025-11-05": "Prakash Gurpurb Sri Guru Nanak Dev",
+	"2025-12-25": "Christmas",
+
 	// 2026 NSE Equity Derivatives holidays
 	"2026-01-15": "Maharashtra Civic Election Holiday",
 	"2026-01-26": "Republic Day",

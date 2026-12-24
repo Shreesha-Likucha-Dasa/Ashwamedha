@@ -143,6 +143,7 @@ func (e *Engine) executeSmartExit(ctx context.Context, snap *models.MarketSnapsh
 	intent.OrderType = orderType
 	intent.Tag = kite.SanitizeTag(intent.Tag)
 
+	gttFillBase := intent.LimitPrice
 	refBid, refAsk, ltp := intent.LimitPrice, intent.LimitPrice, intent.LimitPrice
 	if hasQ {
 		if q.Bid > 0 {
@@ -183,7 +184,15 @@ func (e *Engine) executeSmartExit(ctx context.Context, snap *models.MarketSnapsh
 
 	filled := false
 	fillPrice := initialLimit
-	if hasQ {
+	if snap != nil && snap.Source == "bhavcopy" && gttFillBase > 0 && (intent.Reason == "LEG_SL" || !hasQ) {
+		// LEG_SL keeps the GTT trigger/Open-gap price instead of the EOD Close; a leg with
+		// no bar today exits at its last recorded mark.
+		if intent.TransactionType == "BUY" {
+			fillPrice = risk.SnapTick05(gttFillBase + cfg.SlippagePts)
+		} else {
+			fillPrice = risk.SnapTick05(math.Max(0.05, gttFillBase-cfg.SlippagePts))
+		}
+	} else if hasQ {
 		if intent.TransactionType == "BUY" {
 			fillPrice = risk.SnapTick05(q.Ask + cfg.SlippagePts)
 		} else {

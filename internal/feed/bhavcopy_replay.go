@@ -28,8 +28,14 @@ var (
 		"OpnPric", "HghPric", "LwPric", "ClsPric", "SttlmPric", "UndrlygPric",
 		"OpnIntrst", "TtlTradgVol", "NewBrdLotQty",
 	}
-	reNormBhavFile = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})_.*fo_bhavcopy\.zip$`)
-	reRawUDiFFFile = regexp.MustCompile(`^BhavCopy_NSE_FO_0_0_0_(\d{4})(\d{2})(\d{2})_F_0000\.csv\.zip$`)
+	reNormBhavFile   = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})_.*fo_bhavcopy\.zip$`)
+	reRawUDiFFFile   = regexp.MustCompile(`^BhavCopy_NSE_FO_0_0_0_(\d{4})(\d{2})(\d{2})_F_0000\.csv\.zip$`)
+	reLegacyBhavFile = regexp.MustCompile(`(?i)^fo(\d{2})([A-Za-z]{3})(\d{4})bhav\.csv\.zip$`)
+	requiredLegCols  = []string{
+		"INSTRUMENT", "SYMBOL", "EXPIRY_DT", "STRIKE_PR", "OPTION_TYP",
+		"OPEN", "HIGH", "LOW", "CLOSE", "SETTLE_PR",
+		"CONTRACTS", "VAL_INLAKH", "OPEN_INT", "CHG_IN_OI", "TIMESTAMP",
+	}
 )
 
 // BhavcopyOptionBar holds one daily UDiFF NSE F&O Bhavcopy OHLC row for an option contract.
@@ -70,8 +76,8 @@ type BhavcopyDataset struct {
 	SkippedFiles   []string
 }
 
-// extractBhavcopyDate matches both normalized `YYYY-MM-DD_*_fo_bhavcopy.zip` and raw NSE
-// `BhavCopy_NSE_FO_0_0_0_YYYYMMDD_F_0000.csv.zip`, returning normalized `YYYY-MM-DD`.
+// extractBhavcopyDate matches normalized `YYYY-MM-DD_*_fo_bhavcopy.zip`, raw UDiFF
+// `BhavCopy_NSE_FO_0_0_0_YYYYMMDD_F_0000.csv.zip`, and legacy `foDDMONYYYYbhav.csv.zip`.
 func extractBhavcopyDate(name string) (string, bool) {
 	if m := reNormBhavFile.FindStringSubmatch(name); len(m) == 2 {
 		if _, err := time.Parse("2006-01-02", m[1]); err == nil {
@@ -82,6 +88,12 @@ func extractBhavcopyDate(name string) (string, bool) {
 		iso := m[1] + "-" + m[2] + "-" + m[3]
 		if _, err := time.Parse("2006-01-02", iso); err == nil {
 			return iso, true
+		}
+	}
+	if m := reLegacyBhavFile.FindStringSubmatch(name); len(m) == 4 {
+		mon := strings.ToUpper(m[2][:1]) + strings.ToLower(m[2][1:])
+		if t, err := time.Parse("02-Jan-2006", m[1]+"-"+mon+"-"+m[3]); err == nil {
+			return t.Format("2006-01-02"), true
 		}
 	}
 	return "", false
@@ -209,6 +221,13 @@ func parseBhavcopyZip(zipPath string, want map[string]bool) (string, map[string]
 	if err != nil {
 		return "", nil, err
 	}
+	hdrMap := make(map[string]int, len(header))
+	for i, h := range header {
+		hdrMap[strings.TrimSpace(strings.TrimPrefix(h, "\uFEFF"))] = i
+	}
+	if _, isLeg := hdrMap["INSTRUMENT"]; isLeg {
+		return parseLegacyBhavcopyRows(r, hdrMap, want)
+	}
 	col, maxReqIdx, err := resolveUDiFFColumns(header)
 	if err != nil {
 		return "", nil, err
@@ -304,6 +323,219 @@ func parseBhavcopyZip(zipPath string, want map[string]bool) (string, map[string]
 	return tradeDate, dayMap, nil
 }
 
+func gcdInt64(a, b int64) int64 {
+	if a < 0 {
+		a = -a
+	}
+	if b < 0 {
+		b = -b
+	}
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// resolveLegacyLot mirrors Straddle Lab's `_resolve_lot_from_gcd_and_est` for pre-July-2024
+// legacy NSE F&O Bhavcopy CSVs that lack `NewBrdLotQty`.
+func resolveLegacyLot(oiGCD int64, estLot float64) int {
+	if oiGCD > 1 && estLot > 0 {
+		if float64(oiGCD) >= estLot {
+			ratio := int64(math.Round(float64(oiGCD) / estLot))
+			if ratio >= 1 && oiGCD%ratio == 0 && math.Abs(float64(oiGCD/ratio)-estLot)/math.Max(estLot, 1.0) < 0.2 {
+				return int(oiGCD / ratio)
+			}
+		} else {
+			mult := int64(math.Max(1, math.Round(estLot/float64(oiGCD))))
+			cand := oiGCD * mult
+			if math.Abs(float64(cand)-estLot)/math.Max(estLot, 1.0) < 0.2 {
+				return int(cand)
+			}
+		}
+		return int(math.Max(1, math.Round(estLot)))
+	}
+	if oiGCD > 1 {
+		return int(oiGCD)
+	}
+	if estLot > 0 {
+		return int(math.Max(1, math.Round(estLot)))
+	}
+	return 1
+}
+
+func parseLegacyDateISO(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) == 10 && raw[4] == '-' {
+		return raw
+	}
+	parts := strings.Split(raw, "-")
+	if len(parts) == 3 && len(parts[1]) >= 3 {
+		mon := strings.ToUpper(parts[1][:1]) + strings.ToLower(parts[1][1:])
+		if t, err := time.Parse("02-Jan-2006", parts[0]+"-"+mon+"-"+parts[2]); err == nil {
+			return t.Format("2006-01-02")
+		}
+	}
+	for _, layout := range []string{"02-Jan-2006", "2-Jan-2006", "02-January-2006", "02/01/2006"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.Format("2006-01-02")
+		}
+	}
+	return raw
+}
+
+func parseLegacyBhavcopyRows(r *csv.Reader, col map[string]int, want map[string]bool) (string, map[string]*BhavcopySymbolDay, error) {
+	maxReq := -1
+	var missing []string
+	for _, name := range requiredLegCols {
+		i, ok := col[name]
+		if !ok || i < 0 {
+			missing = append(missing, name)
+			continue
+		}
+		if i > maxReq {
+			maxReq = i
+		}
+	}
+	if len(missing) > 0 {
+		return "", nil, fmt.Errorf("missing required legacy Bhavcopy header(s): %s", strings.Join(missing, ", "))
+	}
+	iTp, iSym, iExp, iStrk, iOpt := col["INSTRUMENT"], col["SYMBOL"], col["EXPIRY_DT"], col["STRIKE_PR"], col["OPTION_TYP"]
+	iO, iH, iL, iC, iSet := col["OPEN"], col["HIGH"], col["LOW"], col["CLOSE"], col["SETTLE_PR"]
+	iCts, iVal, iOI, iChg, iTs := col["CONTRACTS"], col["VAL_INLAKH"], col["OPEN_INT"], col["CHG_IN_OI"], col["TIMESTAMP"]
+
+	type rawFut struct {
+		exp string
+		cts int64
+		val float64
+		px  float64
+	}
+	futs := make(map[string][]rawFut)
+	oiGCD := make(map[string]int64)
+	dayMap := make(map[string]*BhavcopySymbolDay)
+	tradeDate := ""
+
+	for {
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil || len(rec) <= maxReq {
+			continue
+		}
+		tp := strings.TrimSpace(rec[iTp])
+		if tp != "FUTIDX" && tp != "FUTSTK" && tp != "OPTIDX" && tp != "OPTSTK" {
+			continue
+		}
+		dt := parseLegacyDateISO(rec[iTs])
+		if tradeDate == "" && dt != "" {
+			tradeDate = dt
+		}
+		sym := strings.ToUpper(strings.TrimSpace(rec[iSym]))
+		if len(want) > 0 && !want[sym] {
+			continue
+		}
+		exp := parseLegacyDateISO(rec[iExp])
+		o, _ := strconv.ParseFloat(strings.TrimSpace(rec[iO]), 64)
+		h, _ := strconv.ParseFloat(strings.TrimSpace(rec[iH]), 64)
+		l, _ := strconv.ParseFloat(strings.TrimSpace(rec[iL]), 64)
+		c, _ := strconv.ParseFloat(strings.TrimSpace(rec[iC]), 64)
+		settle, _ := strconv.ParseFloat(strings.TrimSpace(rec[iSet]), 64)
+		cts, _ := strconv.ParseInt(strings.TrimSpace(rec[iCts]), 10, 64)
+		val, _ := strconv.ParseFloat(strings.TrimSpace(rec[iVal]), 64)
+		oi, _ := strconv.ParseInt(strings.TrimSpace(rec[iOI]), 10, 64)
+		chg, _ := strconv.ParseInt(strings.TrimSpace(rec[iChg]), 10, 64)
+		if oi > 0 {
+			oiGCD[sym] = gcdInt64(oiGCD[sym], oi)
+		}
+		if chg != 0 {
+			oiGCD[sym] = gcdInt64(oiGCD[sym], chg)
+		}
+		if tp == "FUTIDX" || tp == "FUTSTK" {
+			px := c
+			if px <= 0 {
+				px = settle
+			}
+			futs[sym] = append(futs[sym], rawFut{exp: exp, cts: cts, val: val, px: px})
+			continue
+		}
+		opt := strings.ToUpper(strings.TrimSpace(rec[iOpt]))
+		if opt != "CE" && opt != "PE" {
+			continue
+		}
+		strkF, _ := strconv.ParseFloat(strings.TrimSpace(rec[iStrk]), 64)
+		strike := int(math.Round(strkF))
+		if math.Abs(strkF-float64(strike)) > 0.01 {
+			continue
+		}
+		tsym := FormatZerodhaNFOSymbol(sym, exp, strike, opt)
+		sd := dayMap[sym]
+		if sd == nil {
+			sd = &BhavcopySymbolDay{
+				Date:     dt,
+				Symbol:   sym,
+				ByExpiry: make(map[string][]BhavcopyOptionBar),
+			}
+			dayMap[sym] = sd
+		}
+		if _, exists := sd.ByExpiry[exp]; !exists {
+			sd.Expiries = append(sd.Expiries, exp)
+		}
+		sd.ByExpiry[exp] = append(sd.ByExpiry[exp], BhavcopyOptionBar{
+			Date: dt, Symbol: sym, Expiry: exp, Strike: strike, OptionType: opt,
+			Tradingsym: tsym, Open: o, High: h, Low: l, Close: c, Settle: settle,
+			OI: oi, Volume: cts, // contracts, as in UDiFF TtlTradgVol
+		})
+	}
+	for sym, sd := range dayMap {
+		sort.Strings(sd.Expiries)
+		var bestCts int64
+		var estLot float64
+		var nearExp string
+		var nearPx float64
+		for _, fu := range futs[sym] {
+			if fu.exp >= tradeDate && (nearExp == "" || fu.exp < nearExp) && fu.px > 0 {
+				nearExp = fu.exp
+				nearPx = fu.px
+			}
+			if fu.cts > 0 && fu.val > 0 && fu.px > 0 && fu.cts > bestCts {
+				bestCts = fu.cts
+				estLot = (fu.val * 100000.0) / (float64(fu.cts) * fu.px)
+			}
+		}
+		lot := resolveLegacyLot(oiGCD[sym], estLot)
+		sd.Underlying = nearPx
+		sd.LotSize = lot
+		for exp, bars := range sd.ByExpiry {
+			for i := range bars {
+				bars[i].Underlying = nearPx
+				bars[i].LotSize = lot
+			}
+			sd.ByExpiry[exp] = bars
+		}
+	}
+	return tradeDate, dayMap, nil
+}
+
+// MonthlyExpiriesFromList returns the latest listed expiry >= tradeDate for each calendar month.
+func MonthlyExpiriesFromList(tradeDate string, expiries []string) []string {
+	byYM := make(map[string]string)
+	for _, e := range expiries {
+		if e < tradeDate || len(e) < 7 {
+			continue
+		}
+		ym := e[:7]
+		if e > byYM[ym] {
+			byYM[ym] = e
+		}
+	}
+	out := make([]string, 0, len(byYM))
+	for _, e := range byYM {
+		out = append(out, e)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // normalizeBarOHLC prevents false ₹0 gap-through SLs on untraded/settle-only strikes.
 func normalizeBarOHLC(b BhavcopyOptionBar) (px, o, h, l float64, ok bool) {
 	if b.Close <= 0 && b.Settle <= 0 {
@@ -372,6 +604,7 @@ type BhavcopyReplayFeed struct {
 	info       models.InstrumentInfo
 	idx        int
 	dailyClose []float64
+	lastSnap   *models.MarketSnapshot
 }
 
 func NewBhavcopyReplayFeed(vclk *clock.VirtualClock, ds *BhavcopyDataset, symbol string) *BhavcopyReplayFeed {
@@ -400,7 +633,23 @@ func (f *BhavcopyReplayFeed) seedWarmup() {
 
 func (f *BhavcopyReplayFeed) Name() string               { return "Bhavcopy Daily EOD Replay" }
 func (f *BhavcopyReplayFeed) Mode() models.ExecutionMode { return models.ModeReplay }
-func (f *BhavcopyReplayFeed) Reset()                     { f.idx = 0; f.seedWarmup() }
+func (f *BhavcopyReplayFeed) Reset()                     { f.idx = 0; f.lastSnap = nil; f.seedWarmup() }
+
+// The UniverseProvider methods keep RunScanner on the one loaded symbol.
+func (f *BhavcopyReplayFeed) LoadedSources() map[string]string {
+	return map[string]string{f.info.Symbol: "NSE_BHAVCOPY_EOD"}
+}
+
+func (f *BhavcopyReplayFeed) SnapshotFor(symbol string) *models.MarketSnapshot {
+	if !strings.EqualFold(strings.TrimSpace(symbol), f.info.Symbol) {
+		return nil
+	}
+	return f.lastSnap
+}
+
+func (f *BhavcopyReplayFeed) UniverseSpotQuotes() map[string]models.Quote {
+	return bhavSpotQuotes(map[string]*models.MarketSnapshot{f.info.Symbol: f.lastSnap})
+}
 
 func (f *BhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, error) {
 	if f.ds == nil {
@@ -424,10 +673,10 @@ func (f *BhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSnapshot, 
 			f.vclk.Set(ts)
 		}
 		exp := PickMonthlyExpiry(dt, day.Expiries)
-		bars := day.ByExpiry[exp]
-		quotes := make(map[string]models.OptionQuote, len(bars))
+		monthlyExps := MonthlyExpiriesFromList(dt, day.Expiries)
+		primaryBars := day.ByExpiry[exp]
 		lot := 0
-		for _, b := range bars {
+		for _, b := range primaryBars {
 			if b.LotSize > 0 {
 				lot = b.LotSize
 				break
@@ -439,36 +688,40 @@ func (f *BhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSnapshot, 
 		if lot <= 0 {
 			lot = f.info.DefaultLotSize
 		}
-		strikes := make([]int, 0, len(bars)/2)
+		quotes := make(map[string]models.OptionQuote, len(primaryBars)*2)
+		strikes := make([]int, 0, len(primaryBars)/2)
 		strikeSeen := make(map[int]bool)
 		dte := computeDTE(ts, exp)
-		for _, b := range bars {
-			px, o, h, l, valid := normalizeBarOHLC(b)
-			if !valid {
-				continue
-			}
-			buyD, sellD := BuildSyntheticDepth(px, px, lot, false)
-			quotes[b.Tradingsym] = models.OptionQuote{
-				Tradingsymbol: b.Tradingsym,
-				Exchange:      "NFO",
-				Strike:        b.Strike,
-				OptionType:    b.OptionType,
-				Expiry:        b.Expiry,
-				DTE:           dte,
-				LTP:           px,
-				Open:          o,
-				High:          h,
-				Low:           l,
-				Bid:           px,
-				Ask:           px,
-				OI:            b.OI,
-				Volume:        b.Volume,
-				BuyDepth:      buyD,
-				SellDepth:     sellD,
-			}
-			if !strikeSeen[b.Strike] {
-				strikeSeen[b.Strike] = true
-				strikes = append(strikes, b.Strike)
+		for _, mExp := range monthlyExps {
+			mDTE := computeDTE(ts, mExp)
+			for _, b := range day.ByExpiry[mExp] {
+				px, o, h, l, valid := normalizeBarOHLC(b)
+				if !valid {
+					continue
+				}
+				buyD, sellD := BuildSyntheticDepth(px, px, lot, false)
+				quotes[b.Tradingsym] = models.OptionQuote{
+					Tradingsymbol: b.Tradingsym,
+					Exchange:      "NFO",
+					Strike:        b.Strike,
+					OptionType:    b.OptionType,
+					Expiry:        b.Expiry,
+					DTE:           mDTE,
+					LTP:           px,
+					Open:          o,
+					High:          h,
+					Low:           l,
+					Bid:           px,
+					Ask:           px,
+					OI:            b.OI,
+					Volume:        b.Volume,
+					BuyDepth:      buyD,
+					SellDepth:     sellD,
+				}
+				if mExp == exp && !strikeSeen[b.Strike] {
+					strikeSeen[b.Strike] = true
+					strikes = append(strikes, b.Strike)
+				}
 			}
 		}
 		sort.Ints(strikes)
@@ -485,33 +738,35 @@ func (f *BhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSnapshot, 
 		}
 		f.dailyClose = append(f.dailyClose, day.Underlying)
 
-		return &models.MarketSnapshot{
-			Timestamp:    ts,
-			Underlying:   f.info.Symbol,
-			Spot:         round2(day.Underlying),
-			SpotOpen:     round2(day.Underlying),
-			SpotHigh:     round2(day.Underlying),
-			SpotLow:      round2(day.Underlying),
-			PrevClose:    round2(prevClose),
-			VWAP:         round2(day.Underlying),
-			ORBHigh:      round2(day.Underlying),
-			ORBLow:       round2(day.Underlying),
-			VIX:          13.8,
-			VIXOpen:      13.8,
-			Trend7DPct:   trend7D,
-			Expiry:       exp,
-			DTE:          dte,
-			TradingDTE:   risk.TradingDaysToExpiry(ts, exp),
-			LotSize:      lot,
-			StrikeStep:   step,
-			IsStock:      f.info.Category == "STOCK",
-			Quotes:       quotes,
-			Source:       "bhavcopy",
-			StepIndex:    f.idx,
-			TotalSteps:   len(f.ds.Dates),
-			SessionLabel: fmt.Sprintf("Bhavcopy %s • %s", dt, f.info.Symbol),
-			DataQuality:  "NSE_BHAVCOPY_EOD",
-		}, true, nil
+		f.lastSnap = &models.MarketSnapshot{
+			Timestamp:       ts,
+			Underlying:      f.info.Symbol,
+			Spot:            round2(day.Underlying),
+			SpotOpen:        round2(day.Underlying),
+			SpotHigh:        round2(day.Underlying),
+			SpotLow:         round2(day.Underlying),
+			PrevClose:       round2(prevClose),
+			VWAP:            round2(day.Underlying),
+			ORBHigh:         round2(day.Underlying),
+			ORBLow:          round2(day.Underlying),
+			VIX:             13.8,
+			VIXOpen:         13.8,
+			Trend7DPct:      trend7D,
+			Expiry:          exp,
+			MonthlyExpiries: monthlyExps,
+			DTE:             dte,
+			TradingDTE:      risk.TradingDaysToExpiry(ts, exp),
+			LotSize:         lot,
+			StrikeStep:      step,
+			IsStock:         f.info.Category == "STOCK",
+			Quotes:          quotes,
+			Source:          "bhavcopy",
+			StepIndex:       f.idx,
+			TotalSteps:      len(f.ds.Dates),
+			SessionLabel:    fmt.Sprintf("Bhavcopy %s • %s", dt, f.info.Symbol),
+			DataQuality:     "NSE_BHAVCOPY_EOD",
+		}
+		return f.lastSnap, true, nil
 	}
 	return nil, false, nil
 }
@@ -652,6 +907,33 @@ func LoadFOBanCSV(csvPath string) map[string]map[string]bool {
 	return out
 }
 
+// LoadFOBanHistoryMerged loads `<bhavDir>/fo_ban_history.csv` and merges the parent repo's
+// `<bhavDir>/../fo_ban_history.csv` (deduplicated) so pre-2026-12-24 ban history stays available.
+func LoadFOBanHistoryMerged(bhavDir string) map[string]map[string]bool {
+	out := make(map[string]map[string]bool)
+	if strings.TrimSpace(bhavDir) == "" {
+		return out
+	}
+	candidates := []string{
+		filepath.Join(filepath.Dir(filepath.Clean(bhavDir)), "fo_ban_history.csv"),
+		filepath.Join(filepath.Clean(bhavDir), "fo_ban_history.csv"),
+	}
+	for _, p := range candidates {
+		m := LoadFOBanCSV(p)
+		for dt, syms := range m {
+			if out[dt] == nil {
+				out[dt] = make(map[string]bool, len(syms))
+			}
+			for sym, v := range syms {
+				if v {
+					out[dt][sym] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
 // SliceDates returns a view of ds filtered to [fromDate, toDate] inclusive (reusing day maps without copying)
 // and includes up to 10 prior trading dates in WarmupDates so Trend7DPct initializes accurately.
 func (ds *BhavcopyDataset) SliceDates(fromDate, toDate string) *BhavcopyDataset {
@@ -758,6 +1040,35 @@ func (f *UniverseBhavcopyReplayFeed) SnapshotFor(symbol string) *models.MarketSn
 	return f.lastSnaps[strings.ToUpper(strings.TrimSpace(symbol))]
 }
 
+// UniverseSpotQuotes implements feed.UniverseProvider so RunScanner restricts candidates
+// strictly to actually loaded Bhavcopy symbols (preventing ghost Black-Scholes fallback trades).
+func (f *UniverseBhavcopyReplayFeed) UniverseSpotQuotes() map[string]models.Quote {
+	return bhavSpotQuotes(f.lastSnaps)
+}
+
+func bhavSpotQuotes(snaps map[string]*models.MarketSnapshot) map[string]models.Quote {
+	out := make(map[string]models.Quote, len(snaps)+1)
+	out["NSE:INDIA VIX"] = models.Quote{Instrument: "NSE:INDIA VIX", LTP: 13.8}
+	for sym, snap := range snaps {
+		if snap == nil || snap.Spot <= 0 {
+			continue
+		}
+		info := instruments.Lookup(sym)
+		out[info.SpotInstrument] = models.Quote{
+			Instrument: info.SpotInstrument,
+			Symbol:     sym,
+			Exchange:   "NSE",
+			LTP:        snap.Spot,
+			Open:       snap.SpotOpen,
+			High:       snap.SpotHigh,
+			Low:        snap.SpotLow,
+			Close:      snap.PrevClose,
+			Timestamp:  snap.Timestamp,
+		}
+	}
+	return out
+}
+
 func (f *UniverseBhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSnapshot, bool, error) {
 	if f.ds == nil {
 		return nil, false, nil
@@ -774,6 +1085,7 @@ func (f *UniverseBhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSn
 		if f.vclk != nil {
 			f.vclk.Set(ts)
 		}
+		f.lastSnaps = make(map[string]*models.MarketSnapshot, len(f.symbols))
 		var primarySnap *models.MarketSnapshot
 		var firstSnap *models.MarketSnapshot
 		for _, sym := range f.symbols {
@@ -783,9 +1095,10 @@ func (f *UniverseBhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSn
 			}
 			info := instruments.Lookup(sym)
 			exp := PickMonthlyExpiry(dt, day.Expiries)
-			bars := day.ByExpiry[exp]
+			monthlyExps := MonthlyExpiriesFromList(dt, day.Expiries)
+			primaryBars := day.ByExpiry[exp]
 			lot := 0
-			for _, b := range bars {
+			for _, b := range primaryBars {
 				if b.LotSize > 0 {
 					lot = b.LotSize
 					break
@@ -798,23 +1111,26 @@ func (f *UniverseBhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSn
 				lot = info.DefaultLotSize
 			}
 			dte := computeDTE(ts, exp)
-			quotes := make(map[string]models.OptionQuote, len(bars))
+			quotes := make(map[string]models.OptionQuote, len(primaryBars)*2)
 			var strikes []int
 			seen := make(map[int]bool)
-			for _, b := range bars {
-				px, o, h, l, valid := normalizeBarOHLC(b)
-				if !valid {
-					continue
-				}
-				buyD, sellD := BuildSyntheticDepth(px, px, lot, false)
-				quotes[b.Tradingsym] = models.OptionQuote{
-					Tradingsymbol: b.Tradingsym, Exchange: "NFO", Strike: b.Strike, OptionType: b.OptionType,
-					Expiry: b.Expiry, DTE: dte, LTP: px, Open: o, High: h, Low: l,
-					Bid: px, Ask: px, OI: b.OI, Volume: b.Volume, BuyDepth: buyD, SellDepth: sellD,
-				}
-				if !seen[b.Strike] {
-					seen[b.Strike] = true
-					strikes = append(strikes, b.Strike)
+			for _, mExp := range monthlyExps {
+				mDTE := computeDTE(ts, mExp)
+				for _, b := range day.ByExpiry[mExp] {
+					px, o, h, l, valid := normalizeBarOHLC(b)
+					if !valid {
+						continue
+					}
+					buyD, sellD := BuildSyntheticDepth(px, px, lot, false)
+					quotes[b.Tradingsym] = models.OptionQuote{
+						Tradingsymbol: b.Tradingsym, Exchange: "NFO", Strike: b.Strike, OptionType: b.OptionType,
+						Expiry: b.Expiry, DTE: mDTE, LTP: px, Open: o, High: h, Low: l,
+						Bid: px, Ask: px, OI: b.OI, Volume: b.Volume, BuyDepth: buyD, SellDepth: sellD,
+					}
+					if mExp == exp && !seen[b.Strike] {
+						seen[b.Strike] = true
+						strikes = append(strikes, b.Strike)
+					}
 				}
 			}
 			sort.Ints(strikes)
@@ -836,7 +1152,7 @@ func (f *UniverseBhavcopyReplayFeed) Next(ctx context.Context) (*models.MarketSn
 				PrevClose: round2(prevClose), VWAP: round2(day.Underlying),
 				ORBHigh: round2(day.Underlying), ORBLow: round2(day.Underlying),
 				VIX: 13.8, VIXOpen: 13.8, Trend7DPct: trend7D,
-				Expiry: exp, DTE: dte, TradingDTE: risk.TradingDaysToExpiry(ts, exp),
+				Expiry: exp, MonthlyExpiries: monthlyExps, DTE: dte, TradingDTE: risk.TradingDaysToExpiry(ts, exp),
 				LotSize: lot, StrikeStep: step, IsStock: info.Category == "STOCK",
 				Quotes: quotes, Source: "bhavcopy", StepIndex: f.idx, TotalSteps: len(f.ds.Dates),
 				SessionLabel: fmt.Sprintf("Bhavcopy %s (%d symbols)", dt, len(f.symbols)),

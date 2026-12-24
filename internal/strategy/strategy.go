@@ -104,6 +104,11 @@ func snapStep(snap *models.MarketSnapshot) int {
 	return feed.StrikeStep(snap.Underlying)
 }
 
+// offExpiry excludes the other monthly series that Bhavcopy snapshots carry alongside snap.Expiry.
+func offExpiry(snap *models.MarketSnapshot, q models.OptionQuote) bool {
+	return snap.Expiry != "" && q.Expiry != "" && q.Expiry != snap.Expiry
+}
+
 // snapATM matches Straddle Lab's `_select_atm_v2`: picks the listed strike with BOTH CE and PE
 // quotes (> 0) minimizing |strike - Spot|, iterating ascending so lower strike wins exact ties
 // (e.g., spot 767.5 -> 765 instead of 770, 1127.5 -> 1125, 1365.0 -> 1360). Falls back to
@@ -113,7 +118,7 @@ func snapATM(snap *models.MarketSnapshot) int {
 		hasCE := make(map[int]bool)
 		hasPE := make(map[int]bool)
 		for _, q := range snap.Quotes {
-			if q.LTP <= 0 && q.Bid <= 0 && q.Ask <= 0 {
+			if offExpiry(snap, q) || (q.LTP <= 0 && q.Bid <= 0 && q.Ask <= 0) {
 				continue
 			}
 			if q.OptionType == "CE" {
@@ -161,7 +166,7 @@ func findOption(snap *models.MarketSnapshot, targetStrike int, optType string) (
 		return q, true
 	}
 	for _, item := range snap.Quotes {
-		if item.Strike == targetStrike && item.OptionType == optType {
+		if item.Strike == targetStrike && item.OptionType == optType && !offExpiry(snap, item) {
 			return item, true
 		}
 	}
@@ -169,11 +174,12 @@ func findOption(snap *models.MarketSnapshot, targetStrike int, optType string) (
 	var best models.OptionQuote
 	found := false
 	for _, item := range snap.Quotes {
-		if item.OptionType != optType || item.LTP <= 0 {
+		if item.OptionType != optType || item.LTP <= 0 || offExpiry(snap, item) {
 			continue
 		}
 		d := math.Abs(float64(item.Strike - targetStrike))
-		if d < bestDist {
+		// Lower strike wins an exact tie, as in snapATM; map order must not decide.
+		if d < bestDist || (found && d == bestDist && item.Strike < best.Strike) {
 			bestDist = d
 			best = item
 			found = true
@@ -222,9 +228,25 @@ func checkCommonExits(ctx EvalContext, legs []models.PositionLeg) []models.Order
 			}
 		}
 
+		stopExit := func() bool {
+			if ctx.SuppressLegSL || leg.StopLossPrice <= 0 {
+				return false
+			}
+			hit, fill := EvalStandingGTTStopLoss(leg.Side, leg.StopLossPrice, q, curr)
+			if hit {
+				exits = append(exits, exitIntent(leg, fill, ctx.Snapshot.StepIndex, "LEG_SL"))
+			}
+			return hit
+		}
+
 		// 1. Intraday MIS mandatory exit (default 15:15 IST).
 		if leg.Product == models.ProductMIS && mins >= eodMins {
 			exits = append(exits, exitIntent(leg, curr, ctx.Snapshot.StepIndex, "MIS_EOD_EXIT"))
+			continue
+		}
+
+		// Bhavcopy bars carry the whole day's range, so a resting GTT fills before any 15:05 cutoff exit.
+		if ctx.Snapshot.Source == "bhavcopy" && stopExit() {
 			continue
 		}
 
@@ -233,7 +255,7 @@ func checkCommonExits(ctx EvalContext, legs []models.PositionLeg) []models.Order
 		if leg.Underlying != "" && leg.Underlying != "NIFTY" && leg.Underlying != "BANKNIFTY" {
 			isStock = true
 		}
-		dv := risk.CheckDelivery(ctx.Now, isStock, leg.Side, leg.Expiry, ctx.Settings)
+		dv := risk.CheckDelivery(risk.CutoffEvalTime(ctx.Now, ctx.Snapshot.Source), isStock, leg.Side, leg.Expiry, ctx.Settings)
 		if dv.ForceExit {
 			exits = append(exits, exitIntent(leg, curr, ctx.Snapshot.StepIndex, "DELIVERY_CUTOFF"))
 			continue
@@ -254,11 +276,8 @@ func checkCommonExits(ctx EvalContext, legs []models.PositionLeg) []models.Order
 
 		// 4. Leg-wise stop loss (skipped on mid-day scheduled checkpoints when eval_sl_eod_only=true).
 		// Uses exact standing GTT OHLC fill rules when Open/High/Low bar data is present.
-		if !ctx.SuppressLegSL && leg.StopLossPrice > 0 {
-			if hit, fill := EvalStandingGTTStopLoss(leg.Side, leg.StopLossPrice, q, curr); hit {
-				exits = append(exits, exitIntent(leg, fill, ctx.Snapshot.StepIndex, "LEG_SL"))
-				continue
-			}
+		if stopExit() {
+			continue
 		}
 	}
 	return exits
@@ -451,7 +470,7 @@ func BuildPhoenixRecoveryIntents(cycle models.PhoenixCycle, snap *models.MarketS
 		strikeSet := make(map[int]bool)
 		var strikes []int
 		for _, sq := range snap.Quotes {
-			if !strikeSet[sq.Strike] {
+			if !strikeSet[sq.Strike] && !offExpiry(snap, sq) {
 				strikeSet[sq.Strike] = true
 				strikes = append(strikes, sq.Strike)
 			}
@@ -498,7 +517,7 @@ func BuildPhoenixRecoveryIntents(cycle models.PhoenixCycle, snap *models.MarketS
 	strikeSet := make(map[int]bool)
 	var strikes []int
 	for _, q := range snap.Quotes {
-		if !strikeSet[q.Strike] {
+		if !strikeSet[q.Strike] && !offExpiry(snap, q) {
 			strikeSet[q.Strike] = true
 			strikes = append(strikes, q.Strike)
 		}

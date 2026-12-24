@@ -1243,3 +1243,119 @@ func TestV24_NonCompoundedMarginCap(t *testing.T) {
 		t.Fatalf("expected compounding mode to expose ₹15,50,000, got %.2f", avail)
 	}
 }
+
+func TestPhase1_BhavcopyGTTSLPreservedAndZeroGhostScanner(t *testing.T) {
+	eng, _, st := setupTestEngine(t, false, false, 100000)
+	cfg := eng.cfgMgr.Get()
+	cfg.SlippagePts = 0.50
+	cfg.DefaultProduct = models.ProductNRML
+	cfg.ScannerEnabled = true
+	cfg.MarginCapitalINR = 1250000
+	cfg.NRMLMaxDailyLossINR = 45000
+	cfg.EnabledStrategies = map[string]bool{
+		"P1": true, "P2": true, "P3": true, "P4": true, "P5": true,
+		"S0": true, "S1": false, "S2": false, "S3": false,
+	}
+	_, _ = eng.cfgMgr.Update(cfg)
+
+	now := time.Date(2026, 12, 18, 15, 5, 0, 0, clock.IST)
+	eng.mode = models.ModeReplay
+	eng.product = models.ProductNRML
+	eng.activeClk = fixedClock{t: now, virtual: true}
+
+	// 1. Standing GTT SL cap MUST be preserved (NOT overwritten by Close + ₹0.50)!
+	// Short leg SL=32.25; intraday High=40, Close=35.20 -> GTT fill = 32.25 + 0.50 = 32.75 (NOT 35.70!).
+	leg1 := models.PositionLeg{
+		ID: "gtt_leg_1", GroupID: "GTTGRP1", Strategy: models.StrategyP1, Mode: models.ModeReplay,
+		Product: models.ProductNRML, Underlying: "ICICIBANK", Exchange: "NFO",
+		Tradingsymbol: "ICICIBANK26DEC1660PE", Strike: 1660, OptionType: "PE", Expiry: "2026-12-29",
+		Side: "SELL", Quantity: 700, Lots: 1, EntryPrice: 18.95, CurrentPrice: 35.20,
+		StopLossPrice: 32.25, OpenedAt: now.AddDate(0, 0, -1), Status: "OPEN",
+	}
+	sess := eng.sessLocked()
+	sess.openLegs = []models.PositionLeg{leg1}
+	_ = st.UpsertPosition(leg1)
+	bhavSnap := &models.MarketSnapshot{
+		Timestamp: now, Underlying: "ICICIBANK", Spot: 1660, VIX: 13.8, Expiry: "2026-12-29",
+		DTE: 11, TradingDTE: 6, LotSize: 700, StrikeStep: 20, IsStock: true, Source: "bhavcopy",
+		DataQuality: "NSE_BHAVCOPY_EOD",
+		Quotes: map[string]models.OptionQuote{
+			"ICICIBANK26DEC1660PE": {
+				Tradingsymbol: "ICICIBANK26DEC1660PE", LTP: 35.20, Open: 20.0, High: 40.0, Low: 19.0,
+				Bid: 35.20, Ask: 35.20, BuyDepth: []models.DepthLevel{{Price: 35.20, Quantity: 2000}},
+				SellDepth: []models.DepthLevel{{Price: 35.20, Quantity: 2000}},
+			},
+		},
+	}
+	ok := eng.executeSmartExit(context.Background(), bhavSnap, cfg, models.OrderIntent{
+		Tag: "XGTT1", Strategy: models.StrategyP1, GroupID: "GTTGRP1", Underlying: "ICICIBANK",
+		Exchange: "NFO", Tradingsymbol: "ICICIBANK26DEC1660PE", Strike: 1660, OptionType: "PE",
+		Expiry: "2026-12-29", TransactionType: "BUY", OrderType: "LIMIT", Product: models.ProductNRML,
+		Quantity: 700, Lots: 1, LimitPrice: 32.25, Reason: "LEG_SL", IsExit: true,
+	})
+	if !ok {
+		t.Fatalf("expected Bhavcopy LEG_SL exit succeeded")
+	}
+	trades, _ := st.ListClosedTradesByMode(models.ModeReplay, 10)
+	if len(trades) != 1 || trades[0].ExitPrice != 32.75 {
+		t.Fatalf("expected standing GTT fill 32.75 (SL 32.25 + slip 0.50), got %+v", trades)
+	}
+
+	// Open-gap case: Open=38.0 >= SL 32.25 -> EvalStandingGTTStopLoss returns 38.0 -> fill = 38.50!
+	leg2 := leg1
+	leg2.ID = "gtt_leg_2"
+	leg2.GroupID = "GTTGRP2"
+	sess.openLegs = []models.PositionLeg{leg2}
+	_ = st.UpsertPosition(leg2)
+	eng.executeSmartExit(context.Background(), bhavSnap, cfg, models.OrderIntent{
+		Tag: "XGTT2", Strategy: models.StrategyP1, GroupID: "GTTGRP2", Underlying: "ICICIBANK",
+		Exchange: "NFO", Tradingsymbol: "ICICIBANK26DEC1660PE", Strike: 1660, OptionType: "PE",
+		Expiry: "2026-12-29", TransactionType: "BUY", OrderType: "LIMIT", Product: models.ProductNRML,
+		Quantity: 700, Lots: 1, LimitPrice: 38.00, Reason: "LEG_SL", IsExit: true,
+	})
+	trades, _ = st.ListClosedTradesByMode(models.ModeReplay, 10)
+	foundGap := false
+	for _, tr := range trades {
+		if tr.GroupID == "GTTGRP2" && tr.ExitPrice == 38.50 {
+			foundGap = true
+		}
+	}
+	if !foundGap {
+		t.Fatalf("expected Open-gap GTT fill 38.50 (Open 38.00 + slip 0.50), got %+v", trades)
+	}
+
+	// 2. RunScanner on UniverseBhavcopyReplayFeed MUST produce ZERO ghost ADANIENT/ADANIPORTS candidates!
+	ds := &feed.BhavcopyDataset{
+		Dates: []string{"2026-12-17"},
+		ByDaySym: map[string]map[string]*feed.BhavcopySymbolDay{
+			"2026-12-17": {
+				"NIFTY": {
+					Date: "2026-12-17", Symbol: "NIFTY", Underlying: 25500, LotSize: 65, Expiries: []string{"2026-12-29"},
+					ByExpiry: map[string][]feed.BhavcopyOptionBar{
+						"2026-12-29": {
+							{Date: "2026-12-17", Symbol: "NIFTY", Expiry: "2026-12-29", Strike: 25500, OptionType: "CE", Tradingsym: "NIFTY26DEC25500CE", Open: 150, High: 160, Low: 140, Close: 155, Underlying: 25500, LotSize: 65, Volume: 1000},
+							{Date: "2026-12-17", Symbol: "NIFTY", Expiry: "2026-12-29", Strike: 25500, OptionType: "PE", Tradingsym: "NIFTY26DEC25500PE", Open: 145, High: 155, Low: 135, Close: 150, Underlying: 25500, LotSize: 65, Volume: 1000},
+						},
+					},
+				},
+			},
+		},
+	}
+	uf := feed.NewUniverseBhavcopyReplayFeed(clock.NewVirtualClock(now), ds, "NIFTY", []string{"NIFTY"})
+	s0, _, _ := uf.Next(context.Background())
+	eng.mu.Lock()
+	eng.activeFeed = uf
+	sess.lastSnapshot = s0
+	eng.activeClk = fixedClock{t: s0.Timestamp, virtual: true}
+	eng.mu.Unlock()
+
+	cands := eng.RunScanner(context.Background())
+	if len(cands) == 0 {
+		t.Fatalf("expected NIFTY scanner candidates from loaded Bhavcopy feed")
+	}
+	for _, c := range cands {
+		if c.Underlying != "NIFTY" {
+			t.Fatalf("expected ZERO ghost candidates outside loaded symbol set [NIFTY], found %s %s", c.Underlying, c.Strategy)
+		}
+	}
+}

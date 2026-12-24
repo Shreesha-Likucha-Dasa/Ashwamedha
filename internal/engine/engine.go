@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -728,7 +729,7 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 			spotQuotes = qs
 		}
 	}
-	if len(spotQuotes) == 0 {
+	if !hasUniverse && len(spotQuotes) == 0 {
 		spotQuotes = make(map[string]models.Quote, len(instruments.All)+1)
 		vix := 13.8
 		if snap != nil && snap.VIX > 0 {
@@ -753,7 +754,11 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 		}
 	}
 
-	top5 := scanner.Stage1Sweep(now, spotQuotes, cfg, product, regime, 5)
+	topK := 5
+	if isBhavcopyFeed(af) && len(spotQuotes) > 0 {
+		topK = max(5, len(spotQuotes))
+	}
+	top5 := scanner.Stage1Sweep(now, spotQuotes, cfg, product, regime, topK)
 	stage2Inputs := make([]scanner.Stage2Input, 0, len(top5))
 	stage1Cache := make(map[string]scanner.SpotMetrics, len(top5))
 	stage2QuoteCache := make(map[string]models.OptionQuote, len(top5)*2)
@@ -777,6 +782,17 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 				m.High = us.SpotHigh
 				m.Low = us.SpotLow
 				m.Close = us.PrevClose
+				if us.DataQuality == "NSE_BHAVCOPY_EOD" && us.Expiry != "" {
+					m.Expiry = us.Expiry
+					m.DTE = us.DTE
+					m.TradingDTE = us.TradingDTE
+					if us.LotSize > 0 {
+						m.Info.DefaultLotSize = us.LotSize
+					}
+					if us.StrikeStep > 0 {
+						m.Info.DefaultStrikeStep = us.StrikeStep
+					}
+				}
 			}
 		} else {
 			if snap != nil && snap.Underlying == m.Info.Symbol {
@@ -803,8 +819,10 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 	for i, m := range top5 {
 		var ceQ, peQ *models.OptionQuote
 		atm := feed.RoundStrikeForStep(m.Spot, m.Info.DefaultStrikeStep)
+		isBhavSnap := false
 		if hasUniverse {
 			if us := up.SnapshotFor(m.Info.Symbol); us != nil {
+				isBhavSnap = us.DataQuality == "NSE_BHAVCOPY_EOD"
 				if q, ok := us.Quotes[refs[i].ceSym]; ok {
 					cp := q
 					ceQ = &cp
@@ -812,6 +830,20 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 				if q, ok := us.Quotes[refs[i].peSym]; ok {
 					cp := q
 					peQ = &cp
+				}
+				if ceQ == nil || peQ == nil {
+					for _, q := range us.Quotes {
+						if q.Expiry != m.Expiry || q.Strike != atm {
+							continue
+						}
+						if q.OptionType == "CE" && ceQ == nil {
+							cp := q
+							ceQ = &cp
+						} else if q.OptionType == "PE" && peQ == nil {
+							cp := q
+							peQ = &cp
+						}
+					}
 				}
 			}
 		} else if snap != nil && snap.Underlying == m.Info.Symbol {
@@ -840,7 +872,7 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 				}
 			}
 		}
-		if ceQ == nil || peQ == nil {
+		if !isBhavSnap && (ceQ == nil || peQ == nil) {
 			chain := feed.BuildOptionChain(now, m.Info.Symbol, m.Spot, m.VIX, m.Expiry, m.DTE, cfg.SlippagePts)
 			if ceQ == nil {
 				if q, ok := chain[refs[i].ceSym]; ok {
@@ -862,6 +894,42 @@ func (e *Engine) RunScanner(ctx context.Context) []models.ScannerCandidate {
 			stage2QuoteCache[peQ.Tradingsymbol] = *peQ
 		}
 		stage2Inputs = append(stage2Inputs, scanner.Stage2Input{Metrics: m, CE: ceQ, PE: peQ})
+		// Expose cross-month 20-DTE expiries for P5 during Bhavcopy replay (no impact on P1-P4).
+		if hasUniverse && isBhavSnap && cfg.EnabledStrategies["P5"] {
+			if us := up.SnapshotFor(m.Info.Symbol); us != nil && len(us.MonthlyExpiries) > 1 {
+				for _, mExp := range us.MonthlyExpiries {
+					if mExp == m.Expiry {
+						continue
+					}
+					td2 := risk.TradingDaysToExpiry(now, mExp)
+					if td2 < 16 || td2 > 24 {
+						continue
+					}
+					var ce2, pe2 *models.OptionQuote
+					for _, q := range us.Quotes {
+						if q.Expiry != mExp || q.Strike != atm {
+							continue
+						}
+						if q.OptionType == "CE" && ce2 == nil {
+							cp := q
+							ce2 = &cp
+						} else if q.OptionType == "PE" && pe2 == nil {
+							cp := q
+							pe2 = &cp
+						}
+					}
+					if ce2 != nil && pe2 != nil {
+						m2 := m
+						m2.Expiry = mExp
+						m2.TradingDTE = td2
+						if expT, err := time.ParseInLocation("2006-01-02", mExp, clock.IST); err == nil {
+							m2.DTE = int(math.Round(expT.Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, clock.IST)).Hours() / 24.0))
+						}
+						stage2Inputs = append(stage2Inputs, scanner.Stage2Input{Metrics: m2, CE: ce2, PE: pe2})
+					}
+				}
+			}
+		}
 	}
 
 	ranked := scanner.RankStage2(now, stage2Inputs, cfg, regime, avail)
@@ -1142,6 +1210,15 @@ func (e *Engine) startLoopLocked(defaultInterval time.Duration) {
 	}()
 }
 
+// isBhavcopyFeed reports replays backed by recorded NSE prices, where model pricing is never allowed.
+func isBhavcopyFeed(f feed.MarketFeed) bool {
+	switch f.(type) {
+	case *feed.BhavcopyReplayFeed, *feed.UniverseBhavcopyReplayFeed:
+		return true
+	}
+	return false
+}
+
 // snapshotForSymbol returns `activeSnap` if it already matches `underlying`, or resolves the exact
 // synchronized UniverseProvider snapshot (replay) or real Stage-1 metrics + Stage-2 quotes + LiveDryFeed
 // spot quotes (live-dry) without redundant API calls or flat fabricated metrics.
@@ -1178,6 +1255,13 @@ func (e *Engine) snapshotForSymbol(ctx context.Context, underlying string, activ
 	}
 
 	info := instruments.Lookup(u)
+	if isBhavcopyFeed(af) {
+		// No bar today: an empty chain lets exits hold the last recorded mark.
+		return &models.MarketSnapshot{
+			Timestamp: now, Underlying: info.Symbol, IsStock: info.Category == "STOCK",
+			Quotes: map[string]models.OptionQuote{}, Source: "bhavcopy", DataQuality: "NSE_BHAVCOPY_EOD",
+		}
+	}
 	spot := info.FallbackSpot
 	spotOpen := spot
 	spotHigh := spot
@@ -1403,7 +1487,13 @@ func (e *Engine) Step(ctx context.Context) (bool, error) {
 			q, ok = lf.OptionQuoteFor(leg.Tradingsymbol)
 		}
 		if !ok {
-			if e.activeClk.IsVirtual() {
+			if isBhavcopyFeed(f) {
+				warnKey := "missing:" + leg.ID
+				if !sess.warnedFallbackLegs[warnKey] {
+					sess.warnedFallbackLegs[warnKey] = true
+					e.emitEventLocked("WARN", "PRICING", fmt.Sprintf("[%s] No Bhavcopy bar for open leg %s — holding last recorded price.", mode, leg.Tradingsymbol), "")
+				}
+			} else if e.activeClk.IsVirtual() {
 				legSpot := snap.Spot
 				if legUnd != snap.Underlying {
 					if hasUniverse {
@@ -1858,15 +1948,34 @@ func (e *Engine) tryScannerEntries(
 			continue
 		}
 
-		evalCtx := strategy.EvalContext{
-			Now: now, Snapshot: candSnap, Settings: cfg, Product: product,
-			OpenLegs: nil, AllowNewEntries: true, RiskMultiplier: riskMult,
-			DirectionHint: dirHint, SessionMTM: mtm,
+		evalSnaps := []*models.MarketSnapshot{candSnap}
+		if cand.Strategy == models.StrategyP5 && candSnap != nil && len(candSnap.MonthlyExpiries) > 1 {
+			evalSnaps = evalSnaps[:0]
+			for _, mExp := range candSnap.MonthlyExpiries {
+				cp := *candSnap
+				cp.Expiry = mExp
+				cp.TradingDTE = risk.TradingDaysToExpiry(now, mExp)
+				if expT, err := time.ParseInLocation("2006-01-02", mExp, clock.IST); err == nil {
+					cp.DTE = int(math.Round(expT.Sub(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, clock.IST)).Hours() / 24.0))
+				}
+				evalSnaps = append(evalSnaps, &cp)
+			}
 		}
 		var entries []models.OrderIntent
-		for _, in := range strat.Evaluate(evalCtx) {
-			if !in.IsExit {
-				entries = append(entries, in)
+		for _, es := range evalSnaps {
+			evalCtx := strategy.EvalContext{
+				Now: now, Snapshot: es, Settings: cfg, Product: product,
+				OpenLegs: nil, AllowNewEntries: true, RiskMultiplier: riskMult,
+				DirectionHint: dirHint, SessionMTM: mtm,
+			}
+			for _, in := range strat.Evaluate(evalCtx) {
+				if !in.IsExit {
+					entries = append(entries, in)
+				}
+			}
+			if len(entries) > 0 {
+				candSnap = es
+				break
 			}
 		}
 		if len(entries) == 0 {
@@ -2105,6 +2214,18 @@ func (e *Engine) filterAndBudgetEntries(ctx context.Context, sess *modeSession, 
 	return entries
 }
 
+// phoenixCycleReady reports whether a waiting cycle's symbol currently offers a recovery expiry.
+func phoenixCycleReady(cyc models.PhoenixCycle, snap *models.MarketSnapshot, now time.Time) bool {
+	if snap == nil {
+		return false
+	}
+	td := risk.TradingDaysToExpiry(now, snap.Expiry)
+	if cyc.RoundCurrent == 0 && snap.Expiry == cyc.LastExpiry && td >= 3 {
+		return true
+	}
+	return snap.Expiry > cyc.LastExpiry && td <= 7 && td >= 2
+}
+
 // maybeTriggerPhoenixRecovery checks open legs per CycleID (not globally), resolves quotes for the
 // cycle's own underlying, enforces Delivery + Liquidity guards on every recovery leg, and NEVER
 // advances RoundCurrent or Status until finalizeFilledOrder confirms an actual fill!
@@ -2124,8 +2245,9 @@ func (e *Engine) maybeTriggerPhoenixRecovery(ctx context.Context, activeSnap *mo
 	}
 	today := clock.TradingDateIST(now)
 	openBaskets := countOpenBaskets(sess.openLegs)
-	var pending *models.PhoenixCycle
-	for _, cyc := range sess.phoenixCycles {
+	var waiting []models.PhoenixCycle
+	for _, id := range sortedPhoenixCycleIDs(sess.phoenixCycles) {
+		cyc := sess.phoenixCycles[id]
 		if cyc.Status == "WAITING_NEXT_DTE" && cyc.RoundCurrent < cyc.RoundMaxPlanned && cyc.CumulativeLoss > 0 {
 			if hasOpenLegsForCycle(sess.openLegs, cyc.CycleID) {
 				continue
@@ -2135,15 +2257,23 @@ func (e *Engine) maybeTriggerPhoenixRecovery(ctx context.Context, activeSnap *mo
 					continue
 				}
 			}
-			cp := *cyc
-			pending = &cp
-			break
+			waiting = append(waiting, *cyc)
 		}
 	}
 	avail := e.availableFundsLocked(sess, cfg)
 	e.mu.RUnlock()
 	cfg = e.mergeRuntimeFOBan(cfg, now)
 
+	// Oldest READY cycle wins; a cycle still waiting for its DTE window must not block newer ones.
+	var pending *models.PhoenixCycle
+	var recSnap *models.MarketSnapshot
+	for i := range waiting {
+		snap := e.snapshotForSymbol(ctx, waiting[i].Underlying, activeSnap, now, product, cfg, mode)
+		if phoenixCycleReady(waiting[i], snap, now) {
+			pending, recSnap = &waiting[i], snap
+			break
+		}
+	}
 	if pending == nil {
 		return
 	}
@@ -2177,20 +2307,6 @@ func (e *Engine) maybeTriggerPhoenixRecovery(ctx context.Context, activeSnap *mo
 		return
 	}
 
-	recSnap := e.snapshotForSymbol(ctx, pending.Underlying, activeSnap, now, product, cfg, mode)
-	if recSnap == nil {
-		return
-	}
-	td := risk.TradingDaysToExpiry(now, recSnap.Expiry)
-	ready := false
-	if pending.RoundCurrent == 0 && recSnap.Expiry == pending.LastExpiry && td >= 3 {
-		ready = true
-	} else if recSnap.Expiry > pending.LastExpiry && td <= 7 && td >= 2 {
-		ready = true
-	}
-	if !ready {
-		return
-	}
 	baseQty := max(1, pending.BaseLots) * recSnap.LotSize
 	recIntents := strategy.BuildPhoenixRecoveryIntents(*pending, recSnap, cfg, product, baseQty)
 	if len(recIntents) == 0 {
@@ -2200,7 +2316,7 @@ func (e *Engine) maybeTriggerPhoenixRecovery(ctx context.Context, activeSnap *mo
 	// Enforce Delivery AND 5-level Liquidity Guard on EVERY recovery leg!
 	for i := range recIntents {
 		in := &recIntents[i]
-		dv := risk.CheckDelivery(now, recSnap.IsStock, in.TransactionType, in.Expiry, cfg)
+		dv := risk.CheckDelivery(risk.CutoffEvalTime(now, recSnap.Source), recSnap.IsStock, in.TransactionType, in.Expiry, cfg)
 		if !dv.AllowEntry {
 			deferBlock("DELIVERY", dv.Reason)
 			return
@@ -2959,7 +3075,7 @@ func (e *Engine) stepBaselineLocked(sess *modeSession, snap *models.MarketSnapsh
 			} else {
 				curr = q.Bid
 			}
-		} else if e.activeClk.IsVirtual() {
+		} else if e.activeClk.IsVirtual() && snap.Source != "bhavcopy" {
 			und := l.Underlying
 			if und == "" {
 				und = snap.Underlying
@@ -3086,8 +3202,8 @@ func (e *Engine) State(ctx context.Context, runDoctor bool) models.DashboardStat
 	}
 	cycles := make([]models.PhoenixCycle, 0, len(sess.phoenixCycles))
 	var activePhoenix *models.PhoenixCycle
-	for _, c := range sess.phoenixCycles {
-		cp := *c
+	for _, id := range sortedPhoenixCycleIDs(sess.phoenixCycles) {
+		cp := *sess.phoenixCycles[id]
 		cycles = append(cycles, cp)
 		if activePhoenix == nil && (cp.Status == "BASE_OPEN" || cp.Status == "RECOVERY_OPEN" || cp.Status == "WAITING_NEXT_DTE") {
 			activePhoenix = &cp
@@ -3265,4 +3381,23 @@ func speedLabel(speed int) string {
 
 func round2(v float64) float64 {
 	return math.Round(v*100) / 100
+}
+
+// sortedPhoenixCycleIDs orders cycles oldest-first so recovery scheduling never depends on map order.
+func sortedPhoenixCycleIDs(cycles map[string]*models.PhoenixCycle) []string {
+	ids := make([]string, 0, len(cycles))
+	for id := range cycles {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := cycles[ids[i]], cycles[ids[j]]
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		if ka, kb := a.Underlying+string(a.Strategy), b.Underlying+string(b.Strategy); ka != kb {
+			return ka < kb
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"kite-edge/internal/clock"
+	"kite-edge/internal/risk"
 )
 
 const testUDiFFHeader = "TradDt,FinInstrmTp,TckrSymb,XpryDt,StrkPric,OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,SttlmPric,UndrlygPric,OpnIntrst,TtlTradgVol,NewBrdLotQty\n"
@@ -212,5 +213,75 @@ func TestSyncBhavcopyValidationAtomicSaveAndFOBan(t *testing.T) {
 	rawBan, _ := os.ReadFile(filepath.Join(target, "fo_ban_history.csv"))
 	if gotLines := strings.Count(strings.TrimSpace(string(rawBan)), "\n"); gotLines != 2 {
 		t.Fatalf("expected header + 2 deduped ban rows, got:\n%s", rawBan)
+	}
+}
+
+func TestLegacyBhavcopyParserMultiExpiryAndMergedBan(t *testing.T) {
+	// 1. Verify legacy filename extraction (foDDMONYYYYbhav.csv.zip)
+	if dt, ok := extractBhavcopyDate("fo01JAN2021bhav.csv.zip"); !ok || dt != "2021-01-01" {
+		t.Fatalf("expected legacy filename date 2021-01-01, got %q ok=%v", dt, ok)
+	}
+
+	// 2. Verify legacy CSV parsing with FUTIDX spot, GCD lot size (75), volume=contracts*lot, and 2 monthly expiries!
+	parent := t.TempDir()
+	bhavDir := filepath.Join(parent, "nse_fo_bhavcopy")
+	if err := os.MkdirAll(bhavDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyCSV := "INSTRUMENT,SYMBOL,EXPIRY_DT,STRIKE_PR,OPTION_TYP,OPEN,HIGH,LOW,CLOSE,SETTLE_PR,CONTRACTS,VAL_INLAKH,OPEN_INT,CHG_IN_OI,TIMESTAMP,\n" +
+		"FUTIDX,NIFTY,28-Jan-2021,0,XX,14000,14050,13950,14000,14000,1000,10500,750000,1500,01-JAN-2021,\n" +
+		"OPTIDX,NIFTY,28-Jan-2021,14000,CE,180,210,170,195,195,200,210,15000,750,01-JAN-2021,\n" +
+		"OPTIDX,NIFTY,28-Jan-2021,14000,PE,175,190,160,180,180,180,190,15075,300,01-JAN-2021,\n" +
+		"OPTIDX,NIFTY,25-Feb-2021,14000,CE,320,340,310,330,330,50,55,7500,150,01-JAN-2021,\n" +
+		"OPTIDX,NIFTY,25-Feb-2021,14000,PE,310,325,300,315,315,40,44,7500,150,01-JAN-2021,\n"
+	if err := os.WriteFile(filepath.Join(bhavDir, "fo01JAN2021bhav.csv.zip"), makeTestBhavZip(t, "fo01JAN2021bhav.csv", legacyCSV), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := LoadBhavcopyDir(bhavDir, []string{"NIFTY"})
+	if err != nil {
+		t.Fatalf("expected legacy CSV loaded cleanly: %v", err)
+	}
+	day := ds.ByDaySym["2021-01-01"]["NIFTY"]
+	if day == nil || day.LotSize != 75 || day.Underlying != 14000 {
+		t.Fatalf("expected NIFTY legacy lot=75 spot=14000, got %+v", day)
+	}
+	if len(day.ByExpiry["2021-01-28"]) != 2 || day.ByExpiry["2021-01-28"][0].Volume != 200 {
+		t.Fatalf("expected volume in contracts=200, got %+v", day.ByExpiry["2021-01-28"])
+	}
+
+	// 3. Verify UniverseBhavcopyReplayFeed implements UniverseProvider, restricts spot quotes to loaded symbols,
+	//    and exposes both monthly expiries (2021-01-28 and 2021-02-25) for cross-month P5 visibility!
+	uf := NewUniverseBhavcopyReplayFeed(clock.NewVirtualClock(time.Now()), ds, "NIFTY", []string{"NIFTY"})
+	var _ UniverseProvider = uf
+	snap, ok, err := uf.Next(context.Background())
+	if err != nil || !ok || snap == nil {
+		t.Fatalf("expected valid snap, got ok=%v err=%v", ok, err)
+	}
+	if len(snap.MonthlyExpiries) != 2 || snap.MonthlyExpiries[0] != "2021-01-28" || snap.MonthlyExpiries[1] != "2021-02-25" {
+		t.Fatalf("expected both monthly expiries exposed, got %v", snap.MonthlyExpiries)
+	}
+	spots := uf.UniverseSpotQuotes()
+	if len(spots) != 2 || spots["NSE:NIFTY 50"].LTP != 14000 || spots["NSE:INDIA VIX"].LTP <= 0 {
+		t.Fatalf("expected ONLY NIFTY + INDIA VIX in UniverseSpotQuotes, got %+v", spots)
+	}
+
+	// 4. Verify LoadFOBanHistoryMerged merges parent repo history + local archive file without duplicates.
+	_ = os.WriteFile(filepath.Join(parent, "fo_ban_history.csv"), []byte("date,symbol\n2021-01-06,SAIL\n2026-12-22,ZEEL\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(bhavDir, "fo_ban_history.csv"), []byte("date,symbol\n2026-12-22,ZEEL\n2026-12-24,SAIL\n"), 0o644)
+	merged := LoadFOBanHistoryMerged(bhavDir)
+	if !merged["2021-01-06"]["SAIL"] || !merged["2026-12-22"]["ZEEL"] || !merged["2026-12-24"]["SAIL"] {
+		t.Fatalf("expected merged parent + local F&O ban history, got %+v", merged)
+	}
+
+	// 5. Verify official 2021-2025 NSE holidays added (and 2021-03-30 NOT treated as a holiday).
+	for _, h := range []string{"2021-11-05", "2022-10-26", "2023-11-14", "2024-01-22", "2024-05-20", "2025-10-22"} {
+		dt, _ := time.ParseInLocation("2006-01-02", h, clock.IST)
+		if risk.IsTradingDay(dt) {
+			t.Fatalf("expected official NSE holiday %s excluded from trading days", h)
+		}
+	}
+	t210330, _ := time.ParseInLocation("2006-01-02", "2021-03-30", clock.IST)
+	if !risk.IsTradingDay(t210330) {
+		t.Fatalf("expected 2021-03-30 (missing archive file, not official holiday) to remain a trading day")
 	}
 }

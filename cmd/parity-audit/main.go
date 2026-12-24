@@ -810,7 +810,7 @@ func stepBasketOHLC(ds *feed.BhavcopyDataset, dateIdx map[string]int, sym, entry
 		// 3. Optional live-mode delivery cutoff (disabled in Pure Parity Mode).
 		if opts.DeliveryCutoffs {
 			isStock := sym != "NIFTY" && sym != "BANKNIFTY"
-			dv := risk.CheckDelivery(snap.Timestamp, isStock, legs[0].Side, expiry, cfg)
+			dv := risk.CheckDelivery(risk.CutoffEvalTime(snap.Timestamp, snap.Source), isStock, legs[0].Side, expiry, cfg)
 			if dv.ForceExit {
 				for i := range legs {
 					if closedFlag[i] {
